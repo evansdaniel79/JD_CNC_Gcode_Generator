@@ -3,20 +3,79 @@
 JD CNC G-code Generator - Main Extension File
 Creates a comprehensive CNC cutter control dialog for Inkscape.
 """
+import warnings
+# PyGObject's asyncio glue (gi/events.py) triggers DeprecationWarnings on Python 3.14+.
+# They come from the library, not this extension, so silence them before importing gi.
+warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"gi(\.|$)")
+
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk
+from gi.repository import Gtk, Gdk, GdkPixbuf
 from gi.repository import GLib
 import inkex
 from config_manager import ConfigManager
 from svg_parser import SVGParser
 from gcode_logic import GCodeLogic
 import threading
+import traceback
 import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.0.9" # Incremented version for zoom and pan with middle click
+SCRIPT_VERSION = "1.1.0"
+
+APP_ID = "jd-cnc-gcode-generator"
+APP_NAME = "JD CNC G-code Generator"
+
+
+def _setup_app_identity():
+    """Gives the window its logo and a stable app id so KDE shows the logo in the taskbar.
+
+    - Window icon: shown in the title bar (top-left) and as the default for every window.
+    - Program name: becomes the Wayland app_id / X11 WM_CLASS, which Plasma matches
+      against a .desktop file to pick the taskbar icon and name.
+    - Desktop entry: written once to ~/.local/share/applications (hidden from menus).
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    icon_dir = os.path.join(here, "icons")
+    icon_file = os.path.join(icon_dir, "jd-cnc-256.png")
+
+    GLib.set_prgname(APP_ID)
+    GLib.set_application_name(APP_NAME)
+
+    if os.path.exists(icon_file):
+        try:
+            Gtk.Window.set_default_icon_list([
+                GdkPixbuf.Pixbuf.new_from_file(os.path.join(icon_dir, f"jd-cnc-{s}.png"))
+                for s in (48, 64, 128, 256)
+                if os.path.exists(os.path.join(icon_dir, f"jd-cnc-{s}.png"))
+            ])
+        except Exception as e:
+            logging.warning(f"Could not load window icon: {e}")
+
+        entry = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={APP_NAME}\n"
+            "Comment=Inkscape extension that generates CNC G-code\n"
+            "Exec=inkscape\n"
+            f"Icon={icon_file}\n"
+            "NoDisplay=true\n"
+            f"StartupWMClass={APP_ID}\n"
+        )
+        try:
+            apps_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+            desktop_path = os.path.join(apps_dir, f"{APP_ID}.desktop")
+            existing = None
+            if os.path.exists(desktop_path):
+                with open(desktop_path) as f:
+                    existing = f.read()
+            if existing != entry:
+                os.makedirs(apps_dir, exist_ok=True)
+                with open(desktop_path, "w") as f:
+                    f.write(entry)
+        except OSError as e:
+            logging.warning(f"Could not write desktop entry for the taskbar icon: {e}")
 
 class CNCDialog(Gtk.Dialog):
     def _initial_setup(self):
@@ -30,9 +89,12 @@ class CNCDialog(Gtk.Dialog):
 
     def __init__(self, effect):
         # CORRECTED: Use modern keyword arguments instead of deprecated 'flags'
-        super().__init__(title="JD CNC G-code Generator", modal=True, destroy_with_parent=True)
+        _setup_app_identity()
+        super().__init__(title=APP_NAME, modal=True, destroy_with_parent=True)
         self.effect = effect
-        
+        self._valid_cache = {}   # last valid value of fields that must stay numeric for drawing
+        self._stale = False      # True when settings changed after the last Generate
+
         # Initialize backend components
         self.config_manager = ConfigManager("JD_CNC_Gcode_Generator")
         self.svg_parser = SVGParser(effect.svg)
@@ -83,6 +145,8 @@ class CNCDialog(Gtk.Dialog):
         self.notebook.set_current_page(0)
         self.auto_save_enabled = True
         self.connect_auto_save()
+        self._apply_tooltips()
+        self.connect("key-press-event", self.on_global_key_press)
 
         # Initialize generated paths and G-code state
         self.generated_cut_paths = None
@@ -150,8 +214,10 @@ class CNCDialog(Gtk.Dialog):
         """Connects all relevant UI fields to auto-save handler."""
         def auto_save(*args):
             if self.auto_save_enabled:
+                self._validate_ui()
                 current_config = self.get_config_from_ui()
                 self.config_manager.save_config(current_config)
+                self._mark_stale()
         # Entry fields
         def entry_commit_handler(entry, *args):
             pass  # No undo/redo, so nothing needed here
@@ -166,7 +232,8 @@ class CNCDialog(Gtk.Dialog):
             entry.connect("activate", entry_commit_handler)
         # Radio buttons (origin)
         for btn in [self.origin_front_left, self.origin_front_right, self.origin_center, self.origin_back_left, self.origin_back_right]:
-            btn.connect("toggled", lambda *a: None)
+            btn.connect("toggled", lambda b, *a: auto_save() if b.get_active() else None)
+        self.z_mode_combo.connect("changed", auto_save)
         # Text buffers
         self.start_gcode_buffer.connect("changed", auto_save)
         self.end_gcode_buffer.connect("changed", auto_save)
@@ -620,6 +687,20 @@ class CNCDialog(Gtk.Dialog):
         self.gcode_preview.connect("button-release-event", self.on_gcode_preview_button_release)
         self.gcode_preview.connect("motion-notify-event", self.on_gcode_preview_motion)
         preview_box.pack_start(self.gcode_preview, True, True, 0)
+
+        # Summary line (design size, path counts, estimated time) and usage hint under the preview
+        self.stats_label = Gtk.Label(xalign=0)
+        self.stats_label.set_line_wrap(True)
+        self.stats_label.set_margin_start(8)
+        self.stats_label.set_margin_end(8)
+        self.stats_label.set_margin_top(4)
+        preview_box.pack_start(self.stats_label, False, False, 0)
+        hint_label = Gtk.Label(xalign=0)
+        hint_label.set_markup('<small>Drag the design to move it · Scroll to zoom · Middle-drag to pan · '
+                              'Ctrl+G generate · Ctrl+E export · Ctrl+0 fit view</small>')
+        hint_label.set_margin_start(8)
+        hint_label.set_margin_bottom(4)
+        preview_box.pack_start(hint_label, False, False, 0)
         preview_frame.add(preview_box)
         top_hbox.pack_start(preview_frame, True, True, 0)
 
@@ -707,6 +788,12 @@ class CNCDialog(Gtk.Dialog):
         self.auto_center_button.set_size_request(160, 36) 
         # Pack this first so it appears on the leftmost of the group
         button_box.pack_end(self.auto_center_button, False, False, 0)
+
+        # --- Fit View button ---
+        self.fit_view_button = Gtk.Button(label="Fit View")
+        self.fit_view_button.set_tooltip_text("Reset zoom and pan (Ctrl+0)")
+        self.fit_view_button.connect("clicked", self.on_fit_view_clicked)
+        button_box.pack_end(self.fit_view_button, False, False, 0)
 
         return button_box
 
@@ -828,22 +915,27 @@ class CNCDialog(Gtk.Dialog):
             GLib.idle_add(self.gcode_preview.queue_draw) # Redraw preview with centered paths
             logging.info("Objects centered.")
 
-        except Exception as e:
-            import traceback
-            tb = traceback.format_exc()
-            logging.error(f"Error during auto-centering: {e}") # Log as error
-            logging.error(tb) # Log traceback
 
     def _generate_gcode_from_current_paths(self):
         """
         Generates G-code from the current internal paths (self.generated_cut_paths, self.generated_score_paths).
         Triggers progress indicator.
         """
+        if self.progress_animating:
+            return  # a generation is already running
+
+        # Read and validate the UI on the main thread (GTK widgets are not thread-safe)
+        errors = self._validate_ui()
+        if errors:
+            for err in errors:
+                logging.error(err)
+            return
+        current_config = self.get_config_from_ui()
+
         self.start_progress() # Show progress indicator
 
         def generate_gcode_bg():
             try:
-                current_config = self.get_config_from_ui()
 
                 if not self.generated_cut_paths and not self.generated_score_paths:
                     GLib.idle_add(self.stop_progress)
@@ -889,7 +981,8 @@ class CNCDialog(Gtk.Dialog):
                 import traceback
                 tb = traceback.format_exc()
                 logging.error(f"Error during G-code generation: {e}") # Log as error
-                logging.error(tb) # Log traceback
+                if not isinstance(e, ValueError):
+                    logging.error(tb) # Log traceback only for unexpected errors
 
         threading.Thread(target=generate_gcode_bg, daemon=True).start()
 
@@ -923,7 +1016,8 @@ class CNCDialog(Gtk.Dialog):
             logging.error("No G-code to export.") # Log as error
             return
 
-        self.save_last_export_info()
+        if self._stale:
+            logging.warning("Exporting G-code generated with older settings - press Generate to refresh it.")
         self.show_export_dialog(gcode_to_export, None) # Stats are not directly used in show_export_dialog
 
     def show_export_dialog(self, gcode, stats): # stats parameter is kept for compatibility but not used
@@ -937,9 +1031,18 @@ class CNCDialog(Gtk.Dialog):
         )
         # Corrected: add_buttons expects pairs of (button_text, response_id)
         dialog.add_buttons(
-            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-            Gtk.STOCK_SAVE, Gtk.ResponseType.OK
+            "_Cancel", Gtk.ResponseType.CANCEL,
+            "_Save", Gtk.ResponseType.OK
         )
+        gcode_filter = Gtk.FileFilter()
+        gcode_filter.set_name("G-code (*.gcode, *.gc, *.nc)")
+        for pattern in ("*.gcode", "*.gc", "*.nc"):
+            gcode_filter.add_pattern(pattern)
+        all_filter = Gtk.FileFilter()
+        all_filter.set_name("All files")
+        all_filter.add_pattern("*")
+        dialog.add_filter(gcode_filter)
+        dialog.add_filter(all_filter)
         dialog.set_current_name(last_export.get('filename', 'output.gcode'))
         dialog.set_current_folder(last_export.get('dir', os.path.expanduser('~')))
         dialog.set_do_overwrite_confirmation(True)
@@ -947,21 +1050,18 @@ class CNCDialog(Gtk.Dialog):
         if response == Gtk.ResponseType.OK:
             filename = dialog.get_filename()
             if filename:
-                self.config_manager.save_last_export_info(os.path.dirname(filename), os.path.basename(filename))
-                with open(filename, 'w') as f:
-                    f.write(gcode)
-                self.log_message(f"G-code exported to {filename}")
+                if not os.path.splitext(filename)[1]:
+                    filename += ".gcode"
+                try:
+                    with open(filename, 'w') as f:
+                        f.write(gcode)
+                except OSError as e:
+                    logging.error(f"Could not write {filename}: {e}")
+                else:
+                    self.config_manager.save_last_export_info(os.path.dirname(filename), os.path.basename(filename))
+                    self.log_message(f"G-code exported to {filename}")
         dialog.destroy() # Destroy the dialog after all dialog methods
         
-
-    def save_last_export_info(self):
-        """Saves the last used export directory and filename to the config."""
-        if not hasattr(self, 'last_export_dir'):
-            self.last_export_dir = os.path.expanduser('~')
-        if not hasattr(self, 'last_export_filename') or not self.last_export_filename:
-            self.last_export_filename = 'output.gcode'
-        # No dialog here! Only update config if needed
-        # (All dialog logic is handled in show_export_dialog)
 
     def on_save_default_clicked(self, widget):
         """Ask for confirmation, then save current config as the new default."""
@@ -1026,7 +1126,6 @@ class CNCDialog(Gtk.Dialog):
         """Saves configuration when the dialog is closed."""
         current_config = self.get_config_from_ui()
         self.config_manager.save_config(current_config)
-        Gtk.main_quit()
 
     def load_config_to_ui(self):
         """Populates the UI fields from the loaded config dictionary."""
@@ -1045,6 +1144,7 @@ class CNCDialog(Gtk.Dialog):
         self.servo_score_entry.set_text(c.get("servo_score", "60"))
         self.servo_cut_entry.set_text(c.get("servo_cut", "45"))
         self.servo_travel_entry.set_text(c.get("servo_travel", "120"))
+        self.servo_delay_entry.set_text(str(c.get("servo_delay", "") or "200"))
         # Tool
         self.tool_offset_x_entry.set_text(c.get("tool_offset_x", "0"))
         self.tool_offset_y_entry.set_text(c.get("tool_offset_y", "0"))
@@ -1097,8 +1197,9 @@ class CNCDialog(Gtk.Dialog):
         """Gathers all values from the UI and returns a config dictionary. Stores speeds in mm/s (no conversion)."""
         config = {}
         # Bed & Origin
-        config["bed_width"] = self.bed_width_entry.get_text()
-        config["bed_height"] = self.bed_height_entry.get_text()
+        # Fields the preview math depends on fall back to the last valid value while being edited
+        config["bed_width"] = self._valid_number("bed_width", self.bed_width_entry.get_text(), "300")
+        config["bed_height"] = self._valid_number("bed_height", self.bed_height_entry.get_text(), "200")
         if self.origin_front_left.get_active():
             config["origin_point"] = "front_left"
         elif self.origin_front_right.get_active():
@@ -1134,7 +1235,7 @@ class CNCDialog(Gtk.Dialog):
         # Speed Override
         config["speed_override"] = self.speed_override_entry.get_text()
         # Safety Margin
-        config["safety_margin"] = self.safety_margin_entry.get_text()
+        config["safety_margin"] = self._valid_number("safety_margin", self.safety_margin_entry.get_text(), "5", positive=False)
         # G-code Templates
         config["start_gcode"] = self.start_gcode_buffer.get_text(self.start_gcode_buffer.get_start_iter(), self.start_gcode_buffer.get_end_iter(), False)
         config["end_gcode"] = self.end_gcode_buffer.get_text(self.end_gcode_buffer.get_start_iter(), self.end_gcode_buffer.get_end_iter(), False)
@@ -1393,6 +1494,8 @@ class CNCDialog(Gtk.Dialog):
 
     def set_gcode_text(self, gcode, stats=None, cut_paths=None, score_paths=None):
         self.gcode_text_buffer.set_text(gcode)
+        self._stale = False
+        self._update_stats(stats, cut_paths, score_paths)
         self.gcode_text_view.scroll_to_iter(self.gcode_text_buffer.get_start_iter(), 0.0, False, 0, 0)
         if cut_paths is not None and score_paths is not None:
             self.generated_cut_paths = cut_paths
@@ -1403,45 +1506,6 @@ class CNCDialog(Gtk.Dialog):
             self.generated_score_paths = None
             self.gcode_generated = False
         self.gcode_preview.queue_draw()
-
-    def on_generate_gcode_clicked(self, button):
-        # This method is now redundant, as on_generate_clicked calls _generate_gcode_from_current_paths
-        # Keeping it for now to avoid breaking existing references if any outside this file.
-        # It will be removed in future cleanups.
-        config = self.get_config_from_ui()
-        cut_color = config.get('cut_line_color', '#000000')
-        score_color = config.get('score_line_color', '#FF0000')
-        cut_paths, score_paths = self.svg_parser.get_paths_by_color(cut_color, score_color)
-        bed_w = float(config.get("bed_width", 300))
-        bed_h = float(config.get("bed_height", 200))
-        margin = float(config.get("safety_margin", 5))
-        cut_paths, score_paths = self.center_paths_on_bed(cut_paths, score_paths, bed_w, bed_h, margin)
-        # If no paths after centering, abort
-        if not cut_paths and not score_paths:
-            logging.warning("Unable to generate G-code: could not center paths on bed.")
-            return
-        # Boundary check
-        def out_of_bounds(path):
-            for pt in path:
-                x, y = pt
-                if not (margin <= x <= bed_w - margin and margin <= y <= bed_h - margin):
-                    return True
-            return False
-        any_oob = any(out_of_bounds(p) for p in cut_paths + score_paths)
-        if any_oob:
-            logging.warning("Some paths are outside the bed area or too close to the edge!")
-        # SVG fit check
-        all_points = [pt for path in cut_paths + score_paths for sub in path for pt in sub]
-        if all_points:
-            min_x = min(pt[0] for pt in all_points)
-            max_x = max(pt[0] for pt in all_points)
-            min_y = min(pt[1] for pt in all_points)
-            max_y = max(pt[1] for pt in all_points)
-            if min_x < margin or max_x > bed_w - margin or min_y < margin or max_y > bed_h - margin:
-                logging.warning("SVG drawing does not fit within the configured bed area (with margin)!")
-        gcode, stats = self.gcode_logic.generate(config, cut_paths, score_paths)
-        self.set_gcode_text(gcode, stats, cut_paths, score_paths)
-        logging.info("G-code generated. Stats: " + str(stats))
 
     def center_paths_on_bed(self, cut_paths, score_paths, bed_w, bed_h, margin=0):
         """Centers all paths as a group on the bed, returns new cut_paths and score_paths lists. Handles subpaths."""
@@ -1505,6 +1569,16 @@ class CNCDialog(Gtk.Dialog):
             cr.move_to(0, y)
             cr.line_to(bed_w, y)
         cr.stroke()
+        # Safety margin outline (dashed): everything must stay inside it
+        if margin > 0 and bed_w > 2 * margin and bed_h > 2 * margin:
+            s = scale * self.gcode_preview_zoom
+            cr.save()
+            cr.set_source_rgba(0.85, 0.2, 0.2, 0.6)
+            cr.set_dash([6 / s, 4 / s])
+            cr.set_line_width(1 / s)
+            cr.rectangle(margin, margin, bed_w - 2 * margin, bed_h - 2 * margin)
+            cr.stroke()
+            cr.restore()
         # Draw origin marker (blue) and red/green arrows
         origin = config.get("origin_point", "front_left")
         if origin == "front_left":
@@ -1576,16 +1650,171 @@ class CNCDialog(Gtk.Dialog):
         draw_paths(self.generated_score_paths, (1, 0, 0))  # Red for score
         cr.restore()
 
+    # ------------------------------------------------------------------ polish
     def on_global_key_press(self, widget, event):
-        ctrl = (event.state & Gdk.ModifierType.CONTROL_MASK)
-        keyval = event.keyval
-        if ctrl and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
-            self.undo()
-            return True
-        if ctrl and keyval in (Gdk.KEY_y, Gdk.KEY_Y):
-            self.redo()
-            return True
+        """Ctrl+G generate, Ctrl+E export, Ctrl+0 fit view."""
+        if event.state & Gdk.ModifierType.CONTROL_MASK:
+            key = Gdk.keyval_name(event.keyval)
+            if key in ("g", "G"):
+                self._generate_gcode_from_current_paths()
+                return True
+            if key in ("e", "E"):
+                self.on_export_clicked(None)
+                return True
+            if key == "0":
+                self.on_fit_view_clicked(None)
+                return True
         return False
+
+    def on_fit_view_clicked(self, widget):
+        """Resets zoom and pan so the whole bed is visible."""
+        self.gcode_preview_zoom = 1.0
+        self.gcode_preview_offset = [0, 0]
+        self.gcode_preview.queue_draw()
+
+    def _valid_number(self, key, text, default, positive=True):
+        """Returns text if it is a valid number (> 0, or >= 0 when positive=False);
+        otherwise the last valid value seen for this key, or the default."""
+        try:
+            value = float(text.strip())
+            if value > 0 or (not positive and value >= 0):
+                self._valid_cache[key] = text.strip()
+                return text.strip()
+        except (ValueError, AttributeError):
+            pass
+        return self._valid_cache.get(key, default)
+
+    def _validate_ui(self):
+        """Highlights invalid numeric fields and returns a list of problems (empty = all good)."""
+        stepper = (self.z_mode_combo.get_active_text() or "Servo").lower() == "stepper"
+        positive = lambda v: v > 0
+        non_negative = lambda v: v >= 0
+        anything = lambda v: True
+        angle = lambda v: 0 <= v <= 180
+
+        fields = [
+            (self.bed_width_entry, "Bed width", positive, "must be greater than 0", False),
+            (self.bed_height_entry, "Bed height", positive, "must be greater than 0", False),
+            (self.safety_margin_entry, "Safety margin", non_negative, "must be 0 or more", False),
+            (self.travel_speed_entry, "Travel speed", positive, "must be greater than 0", False),
+            (self.cutting_speed_entry, "Cutting speed", positive, "must be greater than 0", False),
+            (self.scoring_speed_entry, "Scoring speed", positive, "must be greater than 0", False),
+            (self.speed_override_entry, "Speed override", positive, "must be greater than 0", False),
+            (self.tool_offset_x_entry, "X offset", anything, "must be a number", False),
+            (self.tool_offset_y_entry, "Y offset", anything, "must be a number", False),
+            (self.z_plunge_speed_entry, "Z plunge speed", positive, "must be greater than 0", not stepper),
+            (self.z_raise_speed_entry, "Z raise speed", positive, "must be greater than 0", not stepper),
+            (self.z_stepper_cut_entry, "Stepper cut height", anything, "must be a number", not stepper),
+            (self.z_stepper_score_entry, "Stepper score height", anything, "must be a number", not stepper),
+            (self.z_stepper_travel_entry, "Stepper travel height", anything, "must be a number", not stepper),
+            (self.servo_score_entry, "Servo score position", angle, "must be 0-180", stepper),
+            (self.servo_cut_entry, "Servo cut position", angle, "must be 0-180", stepper),
+            (self.servo_travel_entry, "Servo travel position", angle, "must be 0-180", stepper),
+        ]
+        errors = []
+        for entry, name, ok, hint, skip in fields:
+            bad = False
+            if not skip:
+                try:
+                    bad = not ok(float(entry.get_text().strip()))
+                except ValueError:
+                    bad = True
+                if bad:
+                    errors.append(f"{name} {hint}.")
+            self._set_entry_error(entry, bad)
+
+        # Servo delay may be blank (defaults to 200 ms) but not invalid
+        delay_text = self.servo_delay_entry.get_text().strip()
+        delay_bad = False
+        if not stepper and delay_text:
+            try:
+                delay_bad = float(delay_text) < 0
+            except ValueError:
+                delay_bad = True
+            if delay_bad:
+                errors.append("Servo delay must be 0 or more.")
+        self._set_entry_error(self.servo_delay_entry, delay_bad)
+
+        # The safety margin must leave room on the bed
+        try:
+            m = float(self.safety_margin_entry.get_text())
+            if m * 2 >= min(float(self.bed_width_entry.get_text()), float(self.bed_height_entry.get_text())):
+                errors.append("Safety margin is too large for this bed size.")
+                self._set_entry_error(self.safety_margin_entry, True)
+        except ValueError:
+            pass
+        return errors
+
+    @staticmethod
+    def _set_entry_error(entry, bad):
+        ctx = entry.get_style_context()
+        if bad:
+            ctx.add_class("error")
+        else:
+            ctx.remove_class("error")
+
+    def _mark_stale(self):
+        """Tells the user the G-code no longer matches the settings."""
+        if getattr(self, "gcode_generated", False) and hasattr(self, "stats_label"):
+            self._stale = True
+            self.stats_label.set_markup(
+                '<span foreground="#e8a317"><b>Settings changed</b> - press Generate (Ctrl+G) to update the G-code.</span>')
+
+    def _update_stats(self, stats, cut_paths, score_paths):
+        """Shows design size, path counts, length and estimated time under the preview."""
+        if not stats:
+            self.stats_label.set_text("")
+            return
+        points = [pt for plist in (cut_paths or [], score_paths or [])
+                  for path in plist for sub in path for pt in sub]
+        parts = []
+        if points:
+            w = max(p[0] for p in points) - min(p[0] for p in points)
+            h = max(p[1] for p in points) - min(p[1] for p in points)
+            parts.append(f"Design <b>{w:.1f} × {h:.1f} mm</b>")
+        parts.append(f"Cut <b>{sum(len(p) for p in (cut_paths or []))}</b>")
+        parts.append(f"Score <b>{sum(len(p) for p in (score_paths or []))}</b>")
+        parts.append(f"Path <b>{stats.get('distance', 0):.0f} mm</b>")
+        seconds = int(round(stats.get("time", 0) * 60))  # stats time is in minutes
+        if seconds >= 3600:
+            time_text = f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+        else:
+            time_text = f"{seconds // 60}m {seconds % 60:02d}s"
+        parts.append(f"Est. time <b>{time_text}</b>")
+        self.stats_label.set_markup(" · ".join(parts))
+
+    def _apply_tooltips(self):
+        """Adds short explanations to the settings fields."""
+        tips = {
+            self.bed_width_entry: "Travel of the X axis in mm.",
+            self.bed_height_entry: "Travel of the Y axis in mm.",
+            self.safety_margin_entry: "Keep-out border around the bed edge (the dashed red line in the preview).",
+            self.tool_offset_x_entry: "Added to every X coordinate (machine space).",
+            self.tool_offset_y_entry: "Added to every Y coordinate (machine space).",
+            self.tool_diameter_entry: "Needle/blade diameter. Informational for now - no kerf compensation yet.",
+            self.travel_speed_entry: "Speed of moves with the tool up.",
+            self.cutting_speed_entry: "Feed rate along black (cut) lines.",
+            self.scoring_speed_entry: "Feed rate along red (score) lines.",
+            self.speed_override_entry: "Scales the cutting and scoring feed rates (100 = as set).",
+            self.z_plunge_speed_entry: "Speed of the Z move into the material.",
+            self.z_raise_speed_entry: "Speed of the Z move back up to travel height.",
+            self.z_stepper_cut_entry: "Z position while cutting.",
+            self.z_stepper_score_entry: "Z position while scoring.",
+            self.z_stepper_travel_entry: "Z position for travel moves - must clear the needle.",
+            self.servo_score_entry: "Servo angle (0-180) while scoring.",
+            self.servo_cut_entry: "Servo angle (0-180) while cutting.",
+            self.servo_travel_entry: "Servo angle (0-180) for travel moves.",
+            self.servo_delay_entry: "Dwell after each servo move, in ms (blank = 200).",
+            self.max_velocity_xy_entry: "Informational - not written to the G-code.",
+            self.max_velocity_z_entry: "Informational - not written to the G-code.",
+            self.max_acceleration_entry: "Informational - not written to the G-code.",
+            self.jerk_entry: "Informational - not written to the G-code.",
+            self.spindle_speed_entry: "Informational - not written to the G-code.",
+            self.generate_button: "Rebuild the G-code from the current settings (Ctrl+G).",
+            self.auto_center_button: "Center the design on the bed.",
+        }
+        for widget, text in tips.items():
+            widget.set_tooltip_text(text)
 
 # Lower GTK transition/animation time for snappier UI
 settings = Gtk.Settings.get_default()
@@ -1593,7 +1822,7 @@ if settings:
     settings.set_property("gtk-enable-animations", True)
     # gtk-transition-duration is not available in GTK3, so we skip it
 
-class JDCncGcodeGenerator(inkex.Effect):
+class JDCncGcodeGenerator(inkex.EffectExtension):
     """Inkscape Effect class - the entry point for the extension."""
     def __init__(self):
         super(JDCncGcodeGenerator, self).__init__()
@@ -1601,11 +1830,12 @@ class JDCncGcodeGenerator(inkex.Effect):
     def effect(self):
         """This is called by Inkscape when the user runs the extension."""
         if not self.svg.selection:
-            import logging
-            logging.error("Please select objects before running the CNC G-code Generator.")
+            inkex.errormsg("Please select the objects to cut/score (black = cut, red = score) "
+                           "before running the JD CNC G-code Generator.")
             return
         dialog = CNCDialog(self)
         dialog.run()
+        dialog.destroy()  # triggers the final config save
         # When the dialog closes (via destroy), Gtk.main_quit() is called,
         # and the script will exit gracefully.
 

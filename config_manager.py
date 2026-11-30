@@ -96,7 +96,7 @@ class ConfigManager:
             "bed_width": "300",
             "bed_height": "200",
             "units": 0, # 0 for mm, 1 for inches
-            "origin_point": "bottom_left",
+            "origin_point": "front_left",
             "safety_margin": "5",
             "servo_score": "60",
             "servo_cut": "45",
@@ -109,6 +109,8 @@ class ConfigManager:
             "cutting_speed": "1500",
             "scoring_speed": "800",
             "plunge_speed": "500",
+            "z_plunge_speed": "20",
+            "z_raise_speed": "20",
             "speed_override": "100",
             "max_velocity_xy": "5000",
             "max_velocity_z": "5000",
