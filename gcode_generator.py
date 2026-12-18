@@ -16,13 +16,14 @@ import inkex
 from config_manager import ConfigManager
 from svg_parser import SVGParser
 from gcode_logic import GCodeLogic
+import re
 import threading
 import traceback
 import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.2.0"
+SCRIPT_VERSION = "1.3.0"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -91,6 +92,9 @@ _THEME_RULES = [
     "button.suggested-action:hover { background-color: #ffc233; }",
     "button.suggested-action:active { background-color: #e69d00; }",
     f"button.stale {{ box-shadow: inset 0 0 0 2px {ACCENT}; }}",
+    "button.copy-btn { padding: 4px 6px; min-height: 0; min-width: 0; background-image: none; "
+    "background-color: rgba(128, 128, 128, 0.18); border-radius: 6px; }",
+    "button.copy-btn:hover { background-color: rgba(128, 128, 128, 0.35); }",
     # inputs
     "entry { border-radius: 6px; padding: 5px 9px; min-height: 22px; }",
     f"entry:focus {{ box-shadow: inset 0 0 0 2px alpha({ACCENT}, 0.75); }}",
@@ -440,7 +444,7 @@ class CNCDialog(Gtk.Dialog):
         # Draw cutter head circle
         cr.arc(ox, oy, 8, 0, 2 * 3.1416)
         cr.fill_preserve()
-        cr.set_source_rgb(*self.PV_CANVAS)
+        cr.set_source_rgb(*self.PV_CUT)
         cr.set_line_width(1.5)
         cr.stroke()
         # Crosshairs
@@ -453,7 +457,7 @@ class CNCDialog(Gtk.Dialog):
         # Draw X (red) and Y (green) arrows responsively
         arrow_len = 40
         # X arrow (red)
-        cr.set_source_rgb(1, 0.35, 0.30)
+        cr.set_source_rgb(*self.PV_X_ARROW)
         cr.set_line_width(3)
         cr.move_to(ox, oy)
         cr.line_to(ox + arrow_len * x_dir, oy)
@@ -464,7 +468,7 @@ class CNCDialog(Gtk.Dialog):
         cr.line_to(ox + (arrow_len - 10) * x_dir, oy + 7)
         cr.stroke()
         # Y arrow (green)
-        cr.set_source_rgb(0.24, 0.86, 0.52)
+        cr.set_source_rgb(*self.PV_Y_ARROW)
         cr.set_line_width(3)
         cr.move_to(ox, oy)
         cr.line_to(ox, oy + arrow_len * y_dir)
@@ -775,8 +779,6 @@ class CNCDialog(Gtk.Dialog):
         gcode_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         gcode_card.get_style_context().add_class("card")
         self.gcode_text_buffer = Gtk.TextBuffer()
-        self.gcode_comment_tag = self.gcode_text_buffer.create_tag(
-            "comment", foreground="#7f8c99", style=Pango.Style.ITALIC)
         self.gcode_text_view = Gtk.TextView(buffer=self.gcode_text_buffer)
         self.gcode_text_view.set_editable(True)
         self.gcode_text_view.set_cursor_visible(True)
@@ -786,13 +788,33 @@ class CNCDialog(Gtk.Dialog):
         self.gcode_text_view.set_right_margin(12)
         self.gcode_text_view.set_top_margin(10)
         self.gcode_text_view.set_bottom_margin(10)
+        self._create_gcode_tags()
+        self._skip_highlight = False
+        self._highlight_timer = None
+        self.gcode_text_buffer.connect("changed", self._on_gcode_buffer_changed)
         gcode_scroll = Gtk.ScrolledWindow()
         gcode_scroll.set_shadow_type(Gtk.ShadowType.NONE)
         gcode_scroll.set_hexpand(True)
         gcode_scroll.set_vexpand(True)
         gcode_scroll.set_min_content_height(500)
         gcode_scroll.add(self.gcode_text_view)
-        gcode_card.pack_start(gcode_scroll, True, True, 0)
+
+        # Copy-to-clipboard button floating in the top-right corner of the G-code panel
+        gcode_overlay = Gtk.Overlay()
+        gcode_overlay.add(gcode_scroll)
+        self.copy_button = Gtk.Button()
+        self.copy_button.set_image(Gtk.Image.new_from_icon_name("edit-copy-symbolic", Gtk.IconSize.BUTTON))
+        self.copy_button.set_always_show_image(True)
+        self.copy_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.copy_button.get_style_context().add_class("copy-btn")
+        self.copy_button.set_tooltip_text("Copy G-code to clipboard")
+        self.copy_button.set_halign(Gtk.Align.END)
+        self.copy_button.set_valign(Gtk.Align.START)
+        self.copy_button.set_margin_top(8)
+        self.copy_button.set_margin_end(18)
+        self.copy_button.connect("clicked", self.on_copy_clicked)
+        gcode_overlay.add_overlay(self.copy_button)
+        gcode_card.pack_start(gcode_overlay, True, True, 0)
         right_vbox.pack_start(gcode_card, True, True, 0)
 
         # Log panel
@@ -1564,7 +1586,9 @@ class CNCDialog(Gtk.Dialog):
         return new_paths
 
     def set_gcode_text(self, gcode, stats=None, cut_paths=None, score_paths=None):
+        self._skip_highlight = True   # we highlight explicitly below; don't let "changed" schedule a second pass
         self.gcode_text_buffer.set_text(gcode)
+        self._skip_highlight = False
         self._highlight_gcode()
         self._stale = False
         self.generate_button.get_style_context().remove_class("stale")
@@ -1608,37 +1632,66 @@ class CNCDialog(Gtk.Dialog):
         cr.save()
         _rounded_rect(cr, 0, 0, w, h, 8)
         cr.clip()
-        cr.set_source_rgb(*self.PV_CANVAS)
+        cr.set_source_rgb(*self._canvas_color())
         cr.paint()
         self._draw_preview_scene(widget, cr, w, h)
         self._draw_preview_legend(cr)
         cr.restore()
 
-    # Preview palette (dark canvas, readable on any GTK theme)
-    PV_CANVAS = (0.067, 0.078, 0.102)
-    PV_BED = (0.098, 0.114, 0.149)
-    PV_BED_EDGE = (0.30, 0.34, 0.42)
-    PV_GRID = (0.14, 0.165, 0.21)
-    PV_CUT = (0.93, 0.95, 0.98)
-    PV_SCORE = (1.0, 0.35, 0.30)
-    PV_ACCENT = (1.0, 0.69, 0.0)
+    # Preview palette: a soft grey "foam board" bed so black cut lines read clearly,
+    # on a canvas that follows the theme (no bright white glare).
+    PV_CANVAS = (0.118, 0.129, 0.145)   # fallback when the theme gives no base color
+    PV_BED = (0.80, 0.82, 0.85)
+    PV_BED_EDGE = (0.50, 0.53, 0.58)
+    PV_GRID = (0.71, 0.74, 0.78)
+    PV_CUT = (0.07, 0.08, 0.10)
+    PV_SCORE = (0.84, 0.20, 0.16)
+    PV_ACCENT = (0.80, 0.52, 0.0)       # margin outline / origin dot
+    PV_X_ARROW = (0.84, 0.20, 0.16)
+    PV_Y_ARROW = (0.10, 0.60, 0.34)
+
+    def _theme_color(self, name):
+        """Looks up a named GTK theme color as an (r, g, b) tuple, or None."""
+        try:
+            found, rgba = self.get_style_context().lookup_color(name)
+            if found:
+                return (rgba.red, rgba.green, rgba.blue)
+        except Exception:
+            pass
+        return None
+
+    def _theme_is_dark(self):
+        if not hasattr(self, "_dark_theme"):
+            bg = self._theme_color("theme_bg_color")
+            self._dark_theme = True if bg is None else (0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]) < 0.5
+        return self._dark_theme
+
+    def _canvas_color(self):
+        if not hasattr(self, "_canvas_rgb"):
+            self._canvas_rgb = self._theme_color("theme_base_color") or self.PV_CANVAS
+        return self._canvas_rgb
 
     def _draw_preview_legend(self, cr):
         """Small Cut / Score key in the top-left of the preview."""
         cr.save()
         cr.select_font_face("Sans", 0, 0)
         cr.set_font_size(12)
-        x, y = 14, 22
+        text_rgb = (0.85, 0.88, 0.93) if self._theme_is_dark() else (0.15, 0.16, 0.18)
+        x, y = 14, 24
         for color, text in ((self.PV_CUT, "Cut"), (self.PV_SCORE, "Score")):
+            # swatch in the bed color so the line color reads the way it does on the bed
+            _rounded_rect(cr, x, y - 13, 26, 16, 4)
+            cr.set_source_rgb(*self.PV_BED)
+            cr.fill()
             cr.set_source_rgb(*color)
             cr.set_line_width(2.5)
-            cr.move_to(x, y - 4)
-            cr.line_to(x + 16, y - 4)
+            cr.move_to(x + 5, y - 5)
+            cr.line_to(x + 21, y - 5)
             cr.stroke()
-            cr.set_source_rgba(0.85, 0.88, 0.93, 0.9)
-            cr.move_to(x + 22, y)
+            cr.set_source_rgb(*text_rgb)
+            cr.move_to(x + 33, y)
             cr.show_text(text)
-            x += 22 + cr.text_extents(text).x_advance + 18
+            x += 33 + cr.text_extents(text).x_advance + 18
         cr.restore()
 
     def _draw_preview_scene(self, widget, cr, w, h):
@@ -1678,7 +1731,7 @@ class CNCDialog(Gtk.Dialog):
         if margin > 0 and bed_w > 2 * margin and bed_h > 2 * margin:
             s = scale * self.gcode_preview_zoom
             cr.save()
-            cr.set_source_rgba(*self.PV_ACCENT, 0.55)
+            cr.set_source_rgba(*self.PV_ACCENT, 0.9)
             cr.set_dash([6 / s, 4 / s])
             cr.set_line_width(1 / s)
             cr.rectangle(margin, margin, bed_w - 2 * margin, bed_h - 2 * margin)
@@ -1708,13 +1761,13 @@ class CNCDialog(Gtk.Dialog):
         cr.set_source_rgb(*self.PV_ACCENT)
         cr.arc(ox, oy, 10, 0, 2 * 3.1416)
         cr.fill_preserve()
-        cr.set_source_rgb(*self.PV_CANVAS)
+        cr.set_source_rgb(*self.PV_CUT)
         cr.set_line_width(2 / (scale * self.gcode_preview_zoom))
         cr.stroke()
         # Draw X (red) and Y (green) arrows (match bed tab)
         arrow_len = 40
         # X arrow (red)
-        cr.set_source_rgb(1, 0.35, 0.30)
+        cr.set_source_rgb(*self.PV_X_ARROW)
         cr.set_line_width(3 / (scale * self.gcode_preview_zoom))
         cr.move_to(ox, oy)
         cr.line_to(ox + arrow_len * x_dir, oy)
@@ -1725,7 +1778,7 @@ class CNCDialog(Gtk.Dialog):
         cr.line_to(ox + (arrow_len - 10) * x_dir, oy + 7)
         cr.stroke()
         # Y arrow (green)
-        cr.set_source_rgb(0.24, 0.86, 0.52)
+        cr.set_source_rgb(*self.PV_Y_ARROW)
         cr.set_line_width(3 / (scale * self.gcode_preview_zoom))
         cr.move_to(ox, oy)
         cr.line_to(ox, oy + arrow_len * y_dir)
@@ -1858,22 +1911,105 @@ class CNCDialog(Gtk.Dialog):
         else:
             ctx.remove_class("error")
 
+    # ---------------------------------------------------------- G-code highlighting
+    # Token classes follow Kate's G-code syntax definition (gcode.xml): comments, line numbers,
+    # G-words, M-words, axis words (Coordinate), I/J/K-style options, F/S/T tool words,
+    # numbers, #parameters and O-words.
+    _GCODE_TOKEN = re.compile(r"""
+        (?P<comment>;.*$|\([^)]*\)?)
+      | (?P<lineno>^\s*[nN]\s*\d+)
+      | (?P<gword>[gG]\s*\d+(?:\.\d+)?)
+      | (?P<mword>[mM]\s*\d+|%)
+      | (?P<param>\#\s*(?:\d+|<[^>]*>))
+      | (?P<owrd>[oO]\s*\d+)
+      | (?P<tool>[fFsStT](?=\s*[+\-\d\#\[.]))
+      | (?P<axis>[abcu-zABCU-Z](?=[\s+\-\d\#\[.{;]|$))
+      | (?P<opt>[deh-lpqrDEH-LPQR@^](?=[\s+\-\d\#\[.{;]|$))
+      | (?P<number>[+-]?(?:\d+\.?\d*|\.\d+))
+    """, re.VERBOSE)
+
+    # Light colors are Kate's own (gcode.xml / Breeze Light); the dark set keeps the same roles,
+    # lightened for readability on a dark background (comments/numbers follow Breeze Dark).
+    _GCODE_LIGHT = {
+        "comment": dict(foreground="#898887"), "lineno": dict(foreground="#898887"),
+        "gword": dict(weight=Pango.Weight.BOLD),
+        "mword": dict(foreground="#a07400"),
+        "axis": dict(foreground="#a57800", weight=Pango.Weight.BOLD),
+        "opt": dict(foreground="#800080", weight=Pango.Weight.BOLD),
+        "tool": dict(foreground="#0000d6", weight=Pango.Weight.BOLD),
+        "number": dict(foreground="#a64c00", weight=Pango.Weight.BOLD),
+        "param": dict(foreground="#149e05"),
+        "owrd": dict(foreground="#bb7b40"),
+    }
+    _GCODE_DARK = {
+        "comment": dict(foreground="#7a7c7d"), "lineno": dict(foreground="#7a7c7d"),
+        "gword": dict(weight=Pango.Weight.BOLD),
+        "mword": dict(foreground="#d9962b"),
+        "axis": dict(foreground="#e5b13a", weight=Pango.Weight.BOLD),
+        "opt": dict(foreground="#c77dd9", weight=Pango.Weight.BOLD),
+        "tool": dict(foreground="#5aa9ff", weight=Pango.Weight.BOLD),
+        "number": dict(foreground="#f67400", weight=Pango.Weight.BOLD),
+        "param": dict(foreground="#3dd13a"),
+        "owrd": dict(foreground="#e0a06a"),
+    }
+
+    def _create_gcode_tags(self):
+        palette = self._GCODE_DARK if self._theme_is_dark() else self._GCODE_LIGHT
+        self.gcode_tags = {name: self.gcode_text_buffer.create_tag(f"gc_{name}", **props)
+                           for name, props in palette.items()}
+
+    def _on_gcode_buffer_changed(self, buf):
+        """Re-highlights shortly after the user stops typing in the G-code panel."""
+        if self._skip_highlight:
+            return
+        if self._highlight_timer is not None:
+            GLib.source_remove(self._highlight_timer)
+        self._highlight_timer = GLib.timeout_add(300, self._highlight_after_edit)
+
+    def _highlight_after_edit(self):
+        self._highlight_timer = None
+        self._highlight_gcode()
+        return False  # run once
+
     def _highlight_gcode(self):
-        """Dims ';' comments in the G-code panel so the commands stand out."""
+        """Colors G-code tokens in the side panel (Kate-style)."""
         buf = self.gcode_text_buffer
-        buf.remove_tag(self.gcode_comment_tag, buf.get_start_iter(), buf.get_end_iter())
+        start_iter, end_iter = buf.get_start_iter(), buf.get_end_iter()
+        for tag in self.gcode_tags.values():
+            buf.remove_tag(tag, start_iter, end_iter)
         try:
-            for n, line in enumerate(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).split("\n")):
-                i = line.find(";")
-                if i < 0:
-                    continue
-                start = buf.get_iter_at_line_offset(n, i)
-                end = start.copy()
-                if not end.ends_line():
-                    end.forward_to_line_end()
-                buf.apply_tag(self.gcode_comment_tag, start, end)
+            text = buf.get_text(start_iter, end_iter, False)
+            offset = 0
+            for line in text.split("\n"):
+                for m in self._GCODE_TOKEN.finditer(line):
+                    tag = self.gcode_tags.get(m.lastgroup)
+                    if tag is None or m.start() == m.end():
+                        continue
+                    buf.apply_tag(tag, buf.get_iter_at_offset(offset + m.start()),
+                                  buf.get_iter_at_offset(offset + m.end()))
+                offset += len(line) + 1
         except Exception as e:
             logging.debug(f"G-code highlighting skipped: {e}")
+
+    def on_copy_clicked(self, button):
+        """Copies the whole G-code text to the clipboard and briefly confirms with a check mark."""
+        buf = self.gcode_text_buffer
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        if not text.strip():
+            logging.warning("Nothing to copy yet - generate G-code first.")
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()  # keep the text available after the dialog closes
+        self.copy_button.set_image(Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.BUTTON))
+        self.copy_button.set_tooltip_text("Copied!")
+        GLib.timeout_add(1500, self._reset_copy_button)
+        logging.info(f"Copied {text.count(chr(10)) + 1} lines of G-code to the clipboard.")
+
+    def _reset_copy_button(self):
+        self.copy_button.set_image(Gtk.Image.new_from_icon_name("edit-copy-symbolic", Gtk.IconSize.BUTTON))
+        self.copy_button.set_tooltip_text("Copy G-code to clipboard")
+        return False
 
     def _mark_stale(self):
         """Tells the user the G-code no longer matches the settings."""
