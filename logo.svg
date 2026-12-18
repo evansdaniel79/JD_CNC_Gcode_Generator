@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<!-- JD CNC G-code Generator logo (A, geometric): amber "JD" monogram on a dark tile, drawn as paths (no fonts needed),
-     exactly centered on a 512x512 canvas. -->
+<!-- JD CNC G-code Generator logo (Inter Black): amber "JD" monogram on a dark tile, drawn as paths (no fonts needed) and centered. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
@@ -12,14 +11,6 @@
       <stop offset="1" stop-color="#ff9500"/>
     </linearGradient>
   </defs>
-
-  <!-- tile -->
-  <rect x="0" y="0" width="512" height="512" rx="96" fill="url(#tile)"/>
-
-  <!-- J -->
-  <path fill="url(#amber)"
-        d="M168 136 H224 V276 A100 100 0 0 1 124 376 H74 V320 H124 A44 44 0 0 0 168 276 Z"/>
-  <!-- D (outer shape + counter) -->
-  <path fill="url(#amber)" fill-rule="evenodd"
-        d="M248 136 H350 A88 120 0 0 1 350 376 H248 Z M304 192 V320 H346 A36 64 0 0 0 346 192 Z"/>
+  <rect width="512" height="512" rx="96" fill="url(#tile)"/>
+  <path fill="url(#amber)" fill-rule="nonzero" d="M137.89 381C195.01 381 226.96 352.03 226.96 300.21V131H161.07V301.53C161.07 320.07 152.79 329.01 137.89 329.01C122.82 329.01 114.38 320.07 114.38 301.86V285.14H47.49V300.54C47.49 352.19 79.94 381 137.89 381Z M341.99 377.69C416.99 377.69 464.51 331.5 464.51 254.51C464.51 177.36 416.99 131 341 131H246.96V377.69ZM313.85 320.74V187.95H337.36C376.1 187.95 397.29 202.85 397.29 254.51C397.29 306 376.1 320.74 339.34 320.74Z"/>
 </svg>
