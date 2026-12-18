@@ -23,7 +23,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.3.0"
+SCRIPT_VERSION = "1.3.1"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -107,12 +107,25 @@ _THEME_RULES = [
 ]
 
 
-def _apply_theme():
+def _selection_rules(dark):
+    """Replaces the theme's blue selection/hover highlight with the amber accent."""
+    sel_fg = "#ffffff" if dark else "#1b1405"
+    rules = [f"{sel} {{ background-color: rgba(255, 176, 0, 0.45); color: {sel_fg}; }}"
+             for sel in ("entry selection", "spinbutton selection", "textview text selection", "label selection")]
+    rules += [
+        "menuitem:hover { background-color: rgba(255, 176, 0, 0.28); }",
+        "row:selected { background-color: rgba(255, 176, 0, 0.35); }",
+        "treeview.view:selected { background-color: rgba(255, 176, 0, 0.35); }",
+    ]
+    return rules
+
+
+def _apply_theme(dark=True):
     """Applies the extension's look (accent color, rounded controls, tabs). Never fatal."""
     screen = Gdk.Screen.get_default()
     if screen is None:
         return
-    for rule in _THEME_RULES:
+    for rule in _THEME_RULES + _selection_rules(dark):
         try:
             provider = Gtk.CssProvider()
             provider.load_from_data(rule.encode("utf-8"))
@@ -147,7 +160,7 @@ class CNCDialog(Gtk.Dialog):
         _setup_app_identity()
         # The version in the title also shows in the taskbar entry
         super().__init__(title=f"{APP_NAME} v{SCRIPT_VERSION}", modal=True, destroy_with_parent=True)
-        _apply_theme()
+        _apply_theme(self._theme_is_dark())
         self.effect = effect
         self._valid_cache = {}   # last valid value of fields that must stay numeric for drawing
         self._stale = False      # True when settings changed after the last Generate
@@ -298,7 +311,7 @@ class CNCDialog(Gtk.Dialog):
                       self.servo_score_entry, self.servo_cut_entry, self.servo_travel_entry,
                       self.servo_delay_entry, self.tool_offset_x_entry, self.tool_offset_y_entry,
                       self.tool_diameter_entry, self.travel_speed_entry, self.z_plunge_speed_entry, self.z_raise_speed_entry, self.cutting_speed_entry, self.scoring_speed_entry,
-                      self.max_velocity_xy_entry, self.max_velocity_z_entry, self.max_acceleration_entry, self.jerk_entry, self.speed_override_entry, self.safety_margin_entry, self.spindle_speed_entry,
+                      self.safety_margin_entry, self.spindle_speed_entry,
                       self.z_stepper_cut_entry, self.z_stepper_score_entry, self.z_stepper_travel_entry]:
             entry.connect("changed", auto_save)
             entry.connect("focus-out-event", entry_commit_handler)
@@ -444,7 +457,7 @@ class CNCDialog(Gtk.Dialog):
         # Draw cutter head circle
         cr.arc(ox, oy, 8, 0, 2 * 3.1416)
         cr.fill_preserve()
-        cr.set_source_rgb(*self.PV_CUT)
+        cr.set_source_rgb(*self.PV_OUTLINE)
         cr.set_line_width(1.5)
         cr.stroke()
         # Crosshairs
@@ -608,7 +621,7 @@ class CNCDialog(Gtk.Dialog):
         self.notebook.append_page(frame, Gtk.Label(label="Tool Options"))
 
     def create_speeds_and_limits_tab(self):
-        """Creates a combined Speeds & Machine Limits tab with section headers and unit labels in mm/s and mm/s²."""
+        """Creates the Speeds & Limits tab: feed speeds plus the safety margin."""
         frame, grid = self.create_frame("")
         row = 1
         # Speeds Section Header
@@ -616,12 +629,6 @@ class CNCDialog(Gtk.Dialog):
         speeds_label.set_markup('<b>Speeds</b>')
         speeds_label.set_halign(Gtk.Align.START)
         grid.attach(speeds_label, 0, 0, 3, 1) # changed parameter 3 from row to 0
-        # Speed Override
-        grid.attach(Gtk.Label(label="Speed Override"), 0, row, 1, 1)
-        self.speed_override_entry = Gtk.Entry()
-        grid.attach(self.speed_override_entry, 1, row, 1, 1)
-        grid.attach(Gtk.Label(label="%"), 2, row, 1, 1)
-        row += 1
         # Speeds (all in mm/s)
         grid.attach(Gtk.Label(label="Travel Speed (Cutter Up)"), 0, row, 1, 1)
         self.travel_speed_entry = Gtk.Entry()
@@ -648,36 +655,11 @@ class CNCDialog(Gtk.Dialog):
         grid.attach(self.z_raise_speed_entry, 1, row, 1, 1)
         grid.attach(Gtk.Label(label="mm/s"), 2, row, 1, 1)
         row += 1
-        # Limits Section Header
-        limits_label = Gtk.Label()
-        limits_label.set_markup('<b>Machine Limits</b>')
-        limits_label.set_halign(Gtk.Align.START)
-        grid.attach(limits_label, 0, row, 3, 1)
-        row += 1
-        # Max Velocity X/Y
-        grid.attach(Gtk.Label(label="Max Velocity X/Y"), 0, row, 1, 1)
-        self.max_velocity_xy_entry = Gtk.Entry()
-        grid.attach(self.max_velocity_xy_entry, 1, row, 1, 1)
-        grid.attach(Gtk.Label(label="mm/s"), 2, row, 1, 1)
-        row += 1
-        # Max Velocity Z (only for stepper)
-        grid.attach(Gtk.Label(label="Max Velocity Z"), 0, row, 1, 1)
-        self.max_velocity_z_entry = Gtk.Entry()
-        grid.attach(self.max_velocity_z_entry, 1, row, 1, 1)
-        grid.attach(Gtk.Label(label="mm/s"), 2, row, 1, 1)
-        self.max_velocity_z_row = row
-        row += 1
-        # Max Acceleration
-        grid.attach(Gtk.Label(label="Max Acceleration"), 0, row, 1, 1)
-        self.max_acceleration_entry = Gtk.Entry()
-        grid.attach(self.max_acceleration_entry, 1, row, 1, 1)
-        grid.attach(Gtk.Label(label="mm/s²"), 2, row, 1, 1)
-        row += 1
-        # Jerk
-        grid.attach(Gtk.Label(label="Jerk"), 0, row, 1, 1)
-        self.jerk_entry = Gtk.Entry()
-        grid.attach(self.jerk_entry, 1, row, 1, 1)
-        grid.attach(Gtk.Label(label="mm/s³"), 2, row, 1, 1)
+        # Safety Section Header
+        safety_label = Gtk.Label()
+        safety_label.set_markup('<b>Safety</b>')
+        safety_label.set_halign(Gtk.Align.START)
+        grid.attach(safety_label, 0, row, 3, 1)
         row += 1
         # Safety Margin
         grid.attach(Gtk.Label(label="Safety Margin"), 0, row, 1, 1)
@@ -685,19 +667,6 @@ class CNCDialog(Gtk.Dialog):
         grid.attach(self.safety_margin_entry, 1, row, 1, 1)
         grid.attach(Gtk.Label(label="mm"), 2, row, 1, 1)
         self.notebook.append_page(frame, Gtk.Label(label="Speeds & Limits"))
-
-        # Show/hide Z velocity field based on Z mode
-        def update_z_velocity_visibility():
-            mode_text = self.z_mode_combo.get_active_text()
-            mode = mode_text.lower() if mode_text else "servo"
-            visible = (mode == "stepper")
-            self.max_velocity_z_entry.set_visible(visible)
-            # Also hide/show the label next to it
-            for child in grid.get_children():
-                if isinstance(child, Gtk.Label) and child.get_text() == "Max Velocity Z":
-                    child.set_visible(visible)
-        self.z_mode_combo.connect("changed", lambda combo: update_z_velocity_visibility())
-        update_z_velocity_visibility()
 
     def create_gcode_templates_tab(self):
         """Creates the G-code Templates tab."""
@@ -1248,13 +1217,6 @@ class CNCDialog(Gtk.Dialog):
         self.z_raise_speed_entry.set_text(c.get("z_raise_speed", "20"))
         self.cutting_speed_entry.set_text(c.get("cutting_speed", "1500"))
         self.scoring_speed_entry.set_text(c.get("scoring_speed", "800"))
-        # Machine Limits
-        self.max_velocity_xy_entry.set_text(c.get("max_velocity_xy", "5000"))
-        self.max_velocity_z_entry.set_text(c.get("max_velocity_z", "5000"))
-        self.max_acceleration_entry.set_text(c.get("max_acceleration", "100"))
-        self.jerk_entry.set_text(c.get("jerk", "10"))
-        # Speed Override
-        self.speed_override_entry.set_text(c.get("speed_override", "100"))
         # Safety Margin
         self.safety_margin_entry.set_text(c.get("safety_margin", "5"))
         # G-code Templates
@@ -1320,13 +1282,6 @@ class CNCDialog(Gtk.Dialog):
         config["z_raise_speed"] = self.z_raise_speed_entry.get_text()
         config["cutting_speed"] = self.cutting_speed_entry.get_text()
         config["scoring_speed"] = self.scoring_speed_entry.get_text()
-        # Machine Limits
-        config["max_velocity_xy"] = self.max_velocity_xy_entry.get_text()
-        config["max_velocity_z"] = self.max_velocity_z_entry.get_text()
-        config["max_acceleration"] = self.max_acceleration_entry.get_text()  # Already mm/s²
-        config["jerk"] = self.jerk_entry.get_text()  # Already mm/s³
-        # Speed Override
-        config["speed_override"] = self.speed_override_entry.get_text()
         # Safety Margin
         config["safety_margin"] = self._valid_number("safety_margin", self.safety_margin_entry.get_text(), "5", positive=False)
         # G-code Templates
@@ -1638,17 +1593,19 @@ class CNCDialog(Gtk.Dialog):
         self._draw_preview_legend(cr)
         cr.restore()
 
-    # Preview palette: a soft grey "foam board" bed so black cut lines read clearly,
-    # on a canvas that follows the theme (no bright white glare).
-    PV_CANVAS = (0.118, 0.129, 0.145)   # fallback when the theme gives no base color
-    PV_BED = (0.80, 0.82, 0.85)
-    PV_BED_EDGE = (0.50, 0.53, 0.58)
-    PV_GRID = (0.71, 0.74, 0.78)
-    PV_CUT = (0.07, 0.08, 0.10)
-    PV_SCORE = (0.84, 0.20, 0.16)
-    PV_ACCENT = (0.80, 0.52, 0.0)       # margin outline / origin dot
-    PV_X_ARROW = (0.84, 0.20, 0.16)
-    PV_Y_ARROW = (0.10, 0.60, 0.34)
+    # Preview palette "Graphite": a lifted charcoal bed on the theme's own panel color, with soft
+    # off-white cut lines. Contrast was tuned on purpose (WCAG ratios): cut line vs bed ~8:1,
+    # score vs bed ~4.6:1, bed vs panel ~1.4:1 - readable without glare.
+    PV_CANVAS = (0.137, 0.149, 0.161)   # fallback when the theme gives no base color
+    PV_BED = (0.227, 0.247, 0.278)      # #3a3f47
+    PV_BED_EDGE = (0.40, 0.43, 0.486)   # #666e7c
+    PV_GRID = (0.278, 0.302, 0.341)     # #474d57
+    PV_CUT = (0.875, 0.89, 0.914)       # #dfe3e9
+    PV_SCORE = (1.0, 0.54, 0.49)        # #ff8a7e
+    PV_ACCENT = (0.96, 0.68, 0.13)      # margin outline / origin dot
+    PV_X_ARROW = (1.0, 0.54, 0.49)
+    PV_Y_ARROW = (0.30, 0.85, 0.54)
+    PV_OUTLINE = (0.09, 0.10, 0.12)     # thin outline around the origin dot
 
     def _theme_color(self, name):
         """Looks up a named GTK theme color as an (r, g, b) tuple, or None."""
@@ -1761,7 +1718,7 @@ class CNCDialog(Gtk.Dialog):
         cr.set_source_rgb(*self.PV_ACCENT)
         cr.arc(ox, oy, 10, 0, 2 * 3.1416)
         cr.fill_preserve()
-        cr.set_source_rgb(*self.PV_CUT)
+        cr.set_source_rgb(*self.PV_OUTLINE)
         cr.set_line_width(2 / (scale * self.gcode_preview_zoom))
         cr.stroke()
         # Draw X (red) and Y (green) arrows (match bed tab)
@@ -1857,7 +1814,6 @@ class CNCDialog(Gtk.Dialog):
             (self.travel_speed_entry, "Travel speed", positive, "must be greater than 0", False),
             (self.cutting_speed_entry, "Cutting speed", positive, "must be greater than 0", False),
             (self.scoring_speed_entry, "Scoring speed", positive, "must be greater than 0", False),
-            (self.speed_override_entry, "Speed override", positive, "must be greater than 0", False),
             (self.tool_offset_x_entry, "X offset", anything, "must be a number", False),
             (self.tool_offset_y_entry, "Y offset", anything, "must be a number", False),
             (self.z_plunge_speed_entry, "Z plunge speed", positive, "must be greater than 0", not stepper),
@@ -2054,7 +2010,6 @@ class CNCDialog(Gtk.Dialog):
             self.travel_speed_entry: "Speed of moves with the tool up.",
             self.cutting_speed_entry: "Feed rate along black (cut) lines.",
             self.scoring_speed_entry: "Feed rate along red (score) lines.",
-            self.speed_override_entry: "Scales the cutting and scoring feed rates (100 = as set).",
             self.z_plunge_speed_entry: "Speed of the Z move into the material.",
             self.z_raise_speed_entry: "Speed of the Z move back up to travel height.",
             self.z_stepper_cut_entry: "Z position while cutting.",
@@ -2064,10 +2019,6 @@ class CNCDialog(Gtk.Dialog):
             self.servo_cut_entry: "Servo angle (0-180) while cutting.",
             self.servo_travel_entry: "Servo angle (0-180) for travel moves.",
             self.servo_delay_entry: "Dwell after each servo move, in ms (blank = 200).",
-            self.max_velocity_xy_entry: "Informational - not written to the G-code.",
-            self.max_velocity_z_entry: "Informational - not written to the G-code.",
-            self.max_acceleration_entry: "Informational - not written to the G-code.",
-            self.jerk_entry: "Informational - not written to the G-code.",
             self.spindle_speed_entry: "Informational - not written to the G-code.",
             self.generate_button: "Rebuild the G-code from the current settings (Ctrl+G).",
             self.export_button: "Save the G-code to a file (Ctrl+E).",

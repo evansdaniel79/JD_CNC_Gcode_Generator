@@ -111,11 +111,6 @@ class ConfigManager:
             "plunge_speed": "500",
             "z_plunge_speed": "20",
             "z_raise_speed": "20",
-            "speed_override": "100",
-            "max_velocity_xy": "5000",
-            "max_velocity_z": "5000",
-            "max_acceleration": "100",
-            "jerk": "10",
             "start_gcode": "; Start G-code\nG21 ; Set units to mm\nG90 ; Use absolute coordinates\nG28 ; Home all axes\nM3 S{servo_travel}\nG4 P{servo_delay}",
             "end_gcode": "; End G-code\nM3 S{servo_travel}\nG4 P{servo_delay}\nG0 X0 Y0\nM2 ; Program end",
             "z_mode": "servo",  # 'servo' or 'stepper'

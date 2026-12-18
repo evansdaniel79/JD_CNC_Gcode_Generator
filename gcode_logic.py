@@ -73,10 +73,7 @@ class GCodeLogic:
         scoring = kind == "scoring"
         stepper = z_mode == "stepper"
 
-        override = self._f("speed_override", 100) / 100.0
-        if override <= 0:
-            override = 1.0
-        work_speed = self._f("scoring_speed" if scoring else "cutting_speed") * 60 * override  # mm/min
+        work_speed = self._f("scoring_speed" if scoring else "cutting_speed") * 60  # mm/min
         travel_speed = self._f("travel_speed") * 60
 
         if stepper:
