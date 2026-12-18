@@ -10,7 +10,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"gi(\.|$)
 
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk, GdkPixbuf
+from gi.repository import Gtk, Gdk, GdkPixbuf, Pango
 from gi.repository import GLib
 import inkex
 from config_manager import ConfigManager
@@ -22,7 +22,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.1.1"
+SCRIPT_VERSION = "1.2.0"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -77,6 +77,57 @@ def _setup_app_identity():
         except OSError as e:
             logging.warning(f"Could not write desktop entry for the taskbar icon: {e}")
 
+ACCENT = "#ffb000"  # matches the logo
+
+# Each rule is loaded on its own so one unsupported property can never discard the whole theme.
+_THEME_RULES = [
+    # tabs
+    "notebook > header.top > tabs > tab { padding: 9px 20px; min-height: 0; }",
+    f"notebook > header.top > tabs > tab:checked {{ box-shadow: inset 0 -3px {ACCENT}; }}",
+    # buttons
+    "button { border-radius: 8px; padding: 6px 16px; min-height: 24px; }",
+    f"button.suggested-action {{ background-image: none; background-color: {ACCENT}; color: #1b1405; "
+    "border-color: #d99500; font-weight: 600; text-shadow: none; }",
+    "button.suggested-action:hover { background-color: #ffc233; }",
+    "button.suggested-action:active { background-color: #e69d00; }",
+    f"button.stale {{ box-shadow: inset 0 0 0 2px {ACCENT}; }}",
+    # inputs
+    "entry { border-radius: 6px; padding: 5px 9px; min-height: 22px; }",
+    f"entry:focus {{ box-shadow: inset 0 0 0 2px alpha({ACCENT}, 0.75); }}",
+    "entry.error { box-shadow: inset 0 0 0 2px #e5484d; }",
+    # cards around the preview and text panels
+    "box.card { border: 1px solid rgba(128, 128, 128, 0.35); border-radius: 8px; }",
+    # text panels
+    "textview.gcode { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', monospace; font-size: 9.5pt; }",
+    "textview.logview { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', monospace; font-size: 9pt; }",
+]
+
+
+def _apply_theme():
+    """Applies the extension's look (accent color, rounded controls, tabs). Never fatal."""
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
+    for rule in _THEME_RULES:
+        try:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(rule.encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        except Exception as e:  # GLib.Error on a rule this GTK version doesn't understand
+            logging.debug(f"Skipped CSS rule ({e}): {rule}")
+
+
+def _rounded_rect(cr, x, y, w, h, r):
+    """Adds a rounded rectangle path to a cairo context."""
+    import math
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
 class CNCDialog(Gtk.Dialog):
     def _initial_setup(self):
         """
@@ -90,7 +141,9 @@ class CNCDialog(Gtk.Dialog):
     def __init__(self, effect):
         # CORRECTED: Use modern keyword arguments instead of deprecated 'flags'
         _setup_app_identity()
-        super().__init__(title=APP_NAME, modal=True, destroy_with_parent=True)
+        # The version in the title also shows in the taskbar entry
+        super().__init__(title=f"{APP_NAME} v{SCRIPT_VERSION}", modal=True, destroy_with_parent=True)
+        _apply_theme()
         self.effect = effect
         self._valid_cache = {}   # last valid value of fields that must stay numeric for drawing
         self._stale = False      # True when settings changed after the last Generate
@@ -109,8 +162,8 @@ class CNCDialog(Gtk.Dialog):
         self.set_position(Gtk.WindowPosition.CENTER)
 
         # Main layout
-        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        main_box.set_border_width(10)
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        main_box.set_border_width(14)
         # Notebook for tabbed interface
         self.notebook = Gtk.Notebook()
         self.notebook.set_hexpand(True)
@@ -221,8 +274,9 @@ class CNCDialog(Gtk.Dialog):
 
         # Setup tags for colored messages and store them as attributes
         # These tags are created directly on the buffer and then reused.
-        self.info_tag = self.log_buffer.create_tag("info", foreground="white") # White for info and warnings
-        self.error_tag = self.log_buffer.create_tag("error", foreground="#FF0000", weight=600) # Nice red and bold for errors
+        self.info_tag = self.log_buffer.create_tag("info")  # theme default text color (works on light and dark)
+        self.warning_tag = self.log_buffer.create_tag("warning", foreground="#e8a317")
+        self.error_tag = self.log_buffer.create_tag("error", foreground="#e5484d", weight=600)
 
 
     def connect_auto_save(self):
@@ -253,11 +307,11 @@ class CNCDialog(Gtk.Dialog):
         self.start_gcode_buffer.connect("changed", auto_save)
         self.end_gcode_buffer.connect("changed", auto_save)
 
-    def create_frame(self, label, margin=10):
-        """Helper to create a styled frame without a visible label/title."""
+    def create_frame(self, label, margin=18):
+        """Helper to create a borderless, roomy container for a settings tab."""
         frame = Gtk.Frame()
-        frame.set_shadow_type(Gtk.ShadowType.ETCHED_IN)
-        grid = Gtk.Grid(row_spacing=8, column_spacing=10, margin=margin)
+        frame.set_shadow_type(Gtk.ShadowType.NONE)
+        grid = Gtk.Grid(row_spacing=12, column_spacing=14, margin=margin)
         frame.add(grid)
         return frame, grid
 
@@ -344,14 +398,14 @@ class CNCDialog(Gtk.Dialog):
         scale = min(width / bed_w, height / bed_h) * 0.9
         offset_x = (width - bed_w * scale) / 2
         offset_y = (height - bed_h * scale) / 2
-        # Draw bed rectangle
-        cr.set_source_rgb(0.9, 0.9, 0.9)
+        # Draw bed rectangle (same palette as the Home preview)
+        cr.set_source_rgb(*self.PV_BED)
         cr.rectangle(offset_x, offset_y, bed_w * scale, bed_h * scale)
         cr.fill_preserve()
-        cr.set_source_rgb(0.2, 0.2, 0.2)
+        cr.set_source_rgb(*self.PV_BED_EDGE)
         cr.set_line_width(2)
         cr.stroke()
-        cr.set_source_rgb(0.7, 0.7, 0.7)
+        cr.set_source_rgb(*self.PV_GRID)
         cr.set_line_width(1)
         step = 50
         for x in range(step, int(bed_w), step):
@@ -361,8 +415,8 @@ class CNCDialog(Gtk.Dialog):
             cr.move_to(offset_x, offset_y + y * scale)
             cr.line_to(offset_x + bed_w * scale, offset_y + y * scale)
         cr.stroke()
-        # Draw origin/cutter head marker (blue)
-        cr.set_source_rgb(0.1, 0.4, 1.0)
+        # Draw origin/cutter head marker (accent)
+        cr.set_source_rgb(*self.PV_ACCENT)
         cr.set_line_width(3)
         # Map UI to preview: front = bottom, back = top
         if self.origin_front_left.get_active():
@@ -383,14 +437,14 @@ class CNCDialog(Gtk.Dialog):
         else:
             ox, oy = offset_x, offset_y + bed_h * scale
             x_dir, y_dir = 1, -1
-        # Draw cutter head circle (blue)
+        # Draw cutter head circle
         cr.arc(ox, oy, 8, 0, 2 * 3.1416)
         cr.fill_preserve()
-        cr.set_source_rgb(0, 0, 0)
-        cr.set_line_width(1)
+        cr.set_source_rgb(*self.PV_CANVAS)
+        cr.set_line_width(1.5)
         cr.stroke()
         # Crosshairs
-        cr.set_source_rgb(0, 0, 0)
+        cr.set_source_rgb(*self.PV_CUT)
         cr.move_to(ox - 12, oy)
         cr.line_to(ox + 12, oy)
         cr.move_to(ox, oy - 12)
@@ -399,7 +453,7 @@ class CNCDialog(Gtk.Dialog):
         # Draw X (red) and Y (green) arrows responsively
         arrow_len = 40
         # X arrow (red)
-        cr.set_source_rgb(1, 0, 0)
+        cr.set_source_rgb(1, 0.35, 0.30)
         cr.set_line_width(3)
         cr.move_to(ox, oy)
         cr.line_to(ox + arrow_len * x_dir, oy)
@@ -410,7 +464,7 @@ class CNCDialog(Gtk.Dialog):
         cr.line_to(ox + (arrow_len - 10) * x_dir, oy + 7)
         cr.stroke()
         # Y arrow (green)
-        cr.set_source_rgb(0, 0.7, 0)
+        cr.set_source_rgb(0.24, 0.86, 0.52)
         cr.set_line_width(3)
         cr.move_to(ox, oy)
         cr.line_to(ox, oy + arrow_len * y_dir)
@@ -672,18 +726,18 @@ class CNCDialog(Gtk.Dialog):
         main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
         # Horizontal container for preview and right panel
-        top_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         top_hbox.set_hexpand(True)
         top_hbox.set_vexpand(True)
+        top_hbox.set_border_width(12)
 
         # --- 2D G-code preview (left) ---
-        preview_frame = Gtk.Frame()
-        preview_frame.set_shadow_type(Gtk.ShadowType.IN)
-        preview_frame.set_hexpand(True)
-        preview_frame.set_vexpand(True)
-
         preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        
+        preview_box.get_style_context().add_class("card")
+        preview_box.set_hexpand(True)
+        preview_box.set_vexpand(True)
+        preview_frame = preview_box
+
         self.gcode_preview = Gtk.DrawingArea()
         self.gcode_preview.set_size_request(500, 400)
         self.gcode_preview.set_hexpand(True)
@@ -703,62 +757,66 @@ class CNCDialog(Gtk.Dialog):
         self.gcode_preview.connect("motion-notify-event", self.on_gcode_preview_motion)
         preview_box.pack_start(self.gcode_preview, True, True, 0)
 
-        # Summary line (design size, path counts, estimated time) and usage hint under the preview
+        # Summary line under the preview: design size, path counts, length and estimated time
         self.stats_label = Gtk.Label(xalign=0)
         self.stats_label.set_line_wrap(True)
-        self.stats_label.set_margin_start(8)
-        self.stats_label.set_margin_end(8)
-        self.stats_label.set_margin_top(4)
+        self.stats_label.set_margin_start(12)
+        self.stats_label.set_margin_end(12)
+        self.stats_label.set_margin_top(8)
+        self.stats_label.set_margin_bottom(10)
         preview_box.pack_start(self.stats_label, False, False, 0)
-        hint_label = Gtk.Label(xalign=0)
-        hint_label.set_markup('<small>Drag the design to move it · Scroll to zoom · Middle-drag to pan · '
-                              'Ctrl+G generate · Ctrl+E export · Ctrl+0 fit view</small>')
-        hint_label.set_margin_start(8)
-        hint_label.set_margin_bottom(4)
-        preview_box.pack_start(hint_label, False, False, 0)
-        preview_frame.add(preview_box)
         top_hbox.pack_start(preview_frame, True, True, 0)
 
         # --- Right panel: G-code and log ---
-        right_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        right_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         right_vbox.set_hexpand(True)
 
         # G-code panel
-        gcode_frame = Gtk.Frame()
-        gcode_frame.set_shadow_type(Gtk.ShadowType.IN)
-        gcode_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        gcode_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        gcode_card.get_style_context().add_class("card")
         self.gcode_text_buffer = Gtk.TextBuffer()
+        self.gcode_comment_tag = self.gcode_text_buffer.create_tag(
+            "comment", foreground="#7f8c99", style=Pango.Style.ITALIC)
         self.gcode_text_view = Gtk.TextView(buffer=self.gcode_text_buffer)
         self.gcode_text_view.set_editable(True)
         self.gcode_text_view.set_cursor_visible(True)
         self.gcode_text_view.set_monospace(True)
+        self.gcode_text_view.get_style_context().add_class("gcode")
+        self.gcode_text_view.set_left_margin(12)
+        self.gcode_text_view.set_right_margin(12)
+        self.gcode_text_view.set_top_margin(10)
+        self.gcode_text_view.set_bottom_margin(10)
         gcode_scroll = Gtk.ScrolledWindow()
+        gcode_scroll.set_shadow_type(Gtk.ShadowType.NONE)
         gcode_scroll.set_hexpand(True)
         gcode_scroll.set_vexpand(True)
         gcode_scroll.set_min_content_height(500)
         gcode_scroll.add(self.gcode_text_view)
-        gcode_vbox.pack_start(gcode_scroll, True, True, 0)
-        gcode_frame.add(gcode_vbox)
-        right_vbox.pack_start(gcode_frame, True, True, 0)
+        gcode_card.pack_start(gcode_scroll, True, True, 0)
+        right_vbox.pack_start(gcode_card, True, True, 0)
 
         # Log panel
-        log_frame = Gtk.Frame()
-        log_frame.set_shadow_type(Gtk.ShadowType.IN)
-        log_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        log_card.get_style_context().add_class("card")
         self.log_buffer = Gtk.TextBuffer()
         self.log_view = Gtk.TextView(buffer=self.log_buffer)
         self.log_view.set_editable(False)
         self.log_view.set_cursor_visible(False)
         self.log_view.set_monospace(True)
-        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD) # Added this line for text wrapping
+        self.log_view.get_style_context().add_class("logview")
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        self.log_view.set_left_margin(12)
+        self.log_view.set_right_margin(12)
+        self.log_view.set_top_margin(8)
+        self.log_view.set_bottom_margin(8)
         log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_shadow_type(Gtk.ShadowType.NONE)
         log_scroll.set_hexpand(True)
         log_scroll.set_vexpand(True)
         log_scroll.set_min_content_height(80)
         log_scroll.add(self.log_view)
-        log_vbox.pack_start(log_scroll, True, True, 0)
-        log_frame.add(log_vbox)
-        right_vbox.pack_start(log_frame, True, True, 0)
+        log_card.pack_start(log_scroll, True, True, 0)
+        right_vbox.pack_start(log_card, True, True, 0)
 
         top_hbox.pack_start(right_vbox, True, True, 0)
         main_vbox.pack_start(top_hbox, True, True, 0)
@@ -767,25 +825,24 @@ class CNCDialog(Gtk.Dialog):
 
     def create_button_panel(self):
         """Creates the bottom row with Auto Center, Generate and Export G-code buttons."""
-        button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        button_box.set_halign(Gtk.Align.END) # Align buttons to the end (right)
+        button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        button_box.set_halign(Gtk.Align.FILL)
+        button_box.set_margin_top(2)
 
-        # --- Export G-code button ---
+        # --- Export G-code button (primary action, far right) ---
         export_button = Gtk.Button(label="Export G-code")
         export_button.get_style_context().add_class("suggested-action")
         export_button.connect("clicked", self.on_export_clicked)
-        # Pack this last so it appears on the rightmost
+        self.export_button = export_button
         button_box.pack_end(export_button, False, False, 0)
 
         # --- Generate G-code button with overlay ---
         self.generate_button = Gtk.Button(label="Generate G-code")
         self.generate_button.connect("clicked", self.on_generate_clicked)
         self.generate_button_overlay = Gtk.Overlay()
-        self.generate_button_overlay.set_size_request(160, 36) # Consistent size
         self.generate_button_overlay.add(self.generate_button)
         # Progress haze overlay
         self.progress_haze = Gtk.DrawingArea()
-        self.progress_haze.set_size_request(160, 36)
         self.progress_haze.set_no_show_all(True)
         self.progress_haze.set_opacity(0.5)
         self.progress_haze.connect("draw", self.on_progress_haze_draw)
@@ -797,18 +854,15 @@ class CNCDialog(Gtk.Dialog):
         button_box.pack_end(self.generate_button_overlay, False, False, 0)
 
         # --- Auto Center button ---
-        self.auto_center_button = Gtk.Button(label="Auto Center")
-        self.auto_center_button.connect("clicked", self.on_auto_center_clicked)
-        # Set size request to match other buttons for consistency
-        self.auto_center_button.set_size_request(160, 36) 
-        # Pack this first so it appears on the leftmost of the group
-        button_box.pack_end(self.auto_center_button, False, False, 0)
-
-        # --- Fit View button ---
+        # View tools sit on the left, actions on the right
         self.fit_view_button = Gtk.Button(label="Fit View")
         self.fit_view_button.set_tooltip_text("Reset zoom and pan (Ctrl+0)")
         self.fit_view_button.connect("clicked", self.on_fit_view_clicked)
-        button_box.pack_end(self.fit_view_button, False, False, 0)
+        button_box.pack_start(self.fit_view_button, False, False, 0)
+
+        self.auto_center_button = Gtk.Button(label="Auto Center")
+        self.auto_center_button.connect("clicked", self.on_auto_center_clicked)
+        button_box.pack_start(self.auto_center_button, False, False, 0)
 
         return button_box
 
@@ -816,8 +870,8 @@ class CNCDialog(Gtk.Dialog):
         alloc = widget.get_allocation()
         width = alloc.width
         height = alloc.height
-        # Draw blue haze from left to progress_fraction
-        cr.set_source_rgba(0.2, 0.5, 1.0, 0.7)
+        # Draw accent-colored haze from left to progress_fraction
+        cr.set_source_rgba(1.0, 0.69, 0.0, 0.45)
         cr.rectangle(0, 0, width * self.progress_fraction, height)
         cr.fill()
 
@@ -1009,7 +1063,9 @@ class CNCDialog(Gtk.Dialog):
         end_iter = self.log_buffer.get_end_iter()
         if level == "error":
             self.log_buffer.insert_with_tags(end_iter, msg + '\n', self.error_tag)
-        else: # Default to info (including warnings as per new request)
+        elif level == "warning":
+            self.log_buffer.insert_with_tags(end_iter, msg + '\n', self.warning_tag)
+        else:
             self.log_buffer.insert_with_tags(end_iter, msg + '\n', self.info_tag)
         # Optionally, scroll to the end
         self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0, 0)
@@ -1509,7 +1565,9 @@ class CNCDialog(Gtk.Dialog):
 
     def set_gcode_text(self, gcode, stats=None, cut_paths=None, score_paths=None):
         self.gcode_text_buffer.set_text(gcode)
+        self._highlight_gcode()
         self._stale = False
+        self.generate_button.get_style_context().remove_class("stale")
         self._update_stats(stats, cut_paths, score_paths)
         self.gcode_text_view.scroll_to_iter(self.gcode_text_buffer.get_start_iter(), 0.0, False, 0, 0)
         if cut_paths is not None and score_paths is not None:
@@ -1545,13 +1603,45 @@ class CNCDialog(Gtk.Dialog):
 
     def on_gcode_preview_draw(self, widget, cr):
         """Draws a 2D preview of the generated G-code toolpaths, including the cutter bed, grid, and origin with red/green arrows."""
-        # Fill the entire drawing area with white to ensure no transparency
         w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        # Rounded "workbench" canvas so the preview matches the card it sits in
         cr.save()
-        cr.set_source_rgb(1, 1, 1)
-        cr.rectangle(0, 0, w, h)
-        cr.fill()
+        _rounded_rect(cr, 0, 0, w, h, 8)
+        cr.clip()
+        cr.set_source_rgb(*self.PV_CANVAS)
+        cr.paint()
+        self._draw_preview_scene(widget, cr, w, h)
+        self._draw_preview_legend(cr)
         cr.restore()
+
+    # Preview palette (dark canvas, readable on any GTK theme)
+    PV_CANVAS = (0.067, 0.078, 0.102)
+    PV_BED = (0.098, 0.114, 0.149)
+    PV_BED_EDGE = (0.30, 0.34, 0.42)
+    PV_GRID = (0.14, 0.165, 0.21)
+    PV_CUT = (0.93, 0.95, 0.98)
+    PV_SCORE = (1.0, 0.35, 0.30)
+    PV_ACCENT = (1.0, 0.69, 0.0)
+
+    def _draw_preview_legend(self, cr):
+        """Small Cut / Score key in the top-left of the preview."""
+        cr.save()
+        cr.select_font_face("Sans", 0, 0)
+        cr.set_font_size(12)
+        x, y = 14, 22
+        for color, text in ((self.PV_CUT, "Cut"), (self.PV_SCORE, "Score")):
+            cr.set_source_rgb(*color)
+            cr.set_line_width(2.5)
+            cr.move_to(x, y - 4)
+            cr.line_to(x + 16, y - 4)
+            cr.stroke()
+            cr.set_source_rgba(0.85, 0.88, 0.93, 0.9)
+            cr.move_to(x + 22, y)
+            cr.show_text(text)
+            x += 22 + cr.text_extents(text).x_advance + 18
+        cr.restore()
+
+    def _draw_preview_scene(self, widget, cr, w, h):
         config = self.get_config_from_ui()
         bed_w = float(config.get("bed_width", 300))
         bed_h = float(config.get("bed_height", 200))
@@ -1566,15 +1656,15 @@ class CNCDialog(Gtk.Dialog):
         cr.translate(offset_x + self.gcode_preview_offset[0], offset_y + self.gcode_preview_offset[1])
         cr.scale(scale * self.gcode_preview_zoom, scale * self.gcode_preview_zoom)
 
-        # Draw white bed rectangle
-        cr.set_source_rgb(1, 1, 1)
+        # Draw the bed
+        cr.set_source_rgb(*self.PV_BED)
         cr.rectangle(0, 0, bed_w, bed_h)
         cr.fill_preserve()
-        cr.set_source_rgb(0.2, 0.2, 0.2)
+        cr.set_source_rgb(*self.PV_BED_EDGE)
         cr.set_line_width(2 / (scale * self.gcode_preview_zoom))
         cr.stroke()
-        # Draw grid lines (#676767ff)
-        cr.set_source_rgba(0.403, 0.403, 0.403, 1.0)
+        # Draw grid lines
+        cr.set_source_rgb(*self.PV_GRID)
         cr.set_line_width(1 / (scale * self.gcode_preview_zoom))
         step = 50
         for x in range(step, int(bed_w), step):
@@ -1588,7 +1678,7 @@ class CNCDialog(Gtk.Dialog):
         if margin > 0 and bed_w > 2 * margin and bed_h > 2 * margin:
             s = scale * self.gcode_preview_zoom
             cr.save()
-            cr.set_source_rgba(0.85, 0.2, 0.2, 0.6)
+            cr.set_source_rgba(*self.PV_ACCENT, 0.55)
             cr.set_dash([6 / s, 4 / s])
             cr.set_line_width(1 / s)
             cr.rectangle(margin, margin, bed_w - 2 * margin, bed_h - 2 * margin)
@@ -1615,16 +1705,16 @@ class CNCDialog(Gtk.Dialog):
             ox, oy = 0, bed_h
             x_dir, y_dir = 1, -1
         # Draw origin circle
-        cr.set_source_rgb(0.1, 0.4, 1.0)
+        cr.set_source_rgb(*self.PV_ACCENT)
         cr.arc(ox, oy, 10, 0, 2 * 3.1416)
         cr.fill_preserve()
-        cr.set_source_rgb(0, 0, 0)
-        cr.set_line_width(1 / (scale * self.gcode_preview_zoom))
+        cr.set_source_rgb(*self.PV_CANVAS)
+        cr.set_line_width(2 / (scale * self.gcode_preview_zoom))
         cr.stroke()
         # Draw X (red) and Y (green) arrows (match bed tab)
         arrow_len = 40
         # X arrow (red)
-        cr.set_source_rgb(1, 0, 0)
+        cr.set_source_rgb(1, 0.35, 0.30)
         cr.set_line_width(3 / (scale * self.gcode_preview_zoom))
         cr.move_to(ox, oy)
         cr.line_to(ox + arrow_len * x_dir, oy)
@@ -1635,7 +1725,7 @@ class CNCDialog(Gtk.Dialog):
         cr.line_to(ox + (arrow_len - 10) * x_dir, oy + 7)
         cr.stroke()
         # Y arrow (green)
-        cr.set_source_rgb(0, 0.7, 0)
+        cr.set_source_rgb(0.24, 0.86, 0.52)
         cr.set_line_width(3 / (scale * self.gcode_preview_zoom))
         cr.move_to(ox, oy)
         cr.line_to(ox, oy + arrow_len * y_dir)
@@ -1661,8 +1751,8 @@ class CNCDialog(Gtk.Dialog):
                     for pt in sub[1:]:
                         cr.line_to(pt[0], pt[1])
                     cr.stroke()
-        draw_paths(self.generated_cut_paths, (0, 0, 0))  # Black for cut
-        draw_paths(self.generated_score_paths, (1, 0, 0))  # Red for score
+        draw_paths(self.generated_cut_paths, self.PV_CUT)
+        draw_paths(self.generated_score_paths, self.PV_SCORE)
         cr.restore()
 
     # ------------------------------------------------------------------ polish
@@ -1768,10 +1858,28 @@ class CNCDialog(Gtk.Dialog):
         else:
             ctx.remove_class("error")
 
+    def _highlight_gcode(self):
+        """Dims ';' comments in the G-code panel so the commands stand out."""
+        buf = self.gcode_text_buffer
+        buf.remove_tag(self.gcode_comment_tag, buf.get_start_iter(), buf.get_end_iter())
+        try:
+            for n, line in enumerate(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).split("\n")):
+                i = line.find(";")
+                if i < 0:
+                    continue
+                start = buf.get_iter_at_line_offset(n, i)
+                end = start.copy()
+                if not end.ends_line():
+                    end.forward_to_line_end()
+                buf.apply_tag(self.gcode_comment_tag, start, end)
+        except Exception as e:
+            logging.debug(f"G-code highlighting skipped: {e}")
+
     def _mark_stale(self):
         """Tells the user the G-code no longer matches the settings."""
         if getattr(self, "gcode_generated", False) and hasattr(self, "stats_label"):
             self._stale = True
+            self.generate_button.get_style_context().add_class("stale")
             self.stats_label.set_markup(
                 '<span foreground="#e8a317"><b>Settings changed</b> - press Generate (Ctrl+G) to update the G-code.</span>')
 
@@ -1786,17 +1894,17 @@ class CNCDialog(Gtk.Dialog):
         if points:
             w = max(p[0] for p in points) - min(p[0] for p in points)
             h = max(p[1] for p in points) - min(p[1] for p in points)
-            parts.append(f"Design <b>{w:.1f} × {h:.1f} mm</b>")
-        parts.append(f"Cut <b>{sum(len(p) for p in (cut_paths or []))}</b>")
-        parts.append(f"Score <b>{sum(len(p) for p in (score_paths or []))}</b>")
-        parts.append(f"Path <b>{stats.get('distance', 0):.0f} mm</b>")
+            parts.append(f'<span alpha="60%">Design</span> <b>{w:.1f} × {h:.1f} mm</b>')
+        parts.append(f'<span alpha="60%">Cut</span> <b>{sum(len(p) for p in (cut_paths or []))}</b>')
+        parts.append(f'<span alpha="60%">Score</span> <b>{sum(len(p) for p in (score_paths or []))}</b>')
+        parts.append(f'<span alpha="60%">Path</span> <b>{stats.get("distance", 0):.0f} mm</b>')
         seconds = int(round(stats.get("time", 0) * 60))  # stats time is in minutes
         if seconds >= 3600:
             time_text = f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
         else:
             time_text = f"{seconds // 60}m {seconds % 60:02d}s"
-        parts.append(f"Est. time <b>{time_text}</b>")
-        self.stats_label.set_markup(" · ".join(parts))
+        parts.append(f'<span alpha="60%">Est. time</span> <b>{time_text}</b>')
+        self.stats_label.set_markup('  <span alpha="35%">|</span>  '.join(parts))
 
     def _apply_tooltips(self):
         """Adds short explanations to the settings fields."""
@@ -1826,6 +1934,8 @@ class CNCDialog(Gtk.Dialog):
             self.jerk_entry: "Informational - not written to the G-code.",
             self.spindle_speed_entry: "Informational - not written to the G-code.",
             self.generate_button: "Rebuild the G-code from the current settings (Ctrl+G).",
+            self.export_button: "Save the G-code to a file (Ctrl+E).",
+            self.gcode_preview: "Drag the design to move it. Scroll to zoom, middle-drag to pan.",
             self.auto_center_button: "Center the design on the bed.",
         }
         for widget, text in tips.items():
