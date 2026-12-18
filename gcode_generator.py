@@ -8,11 +8,18 @@ import warnings
 # They come from the library, not this extension, so silence them before importing gi.
 warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"gi(\.|$)")
 
+import os
+# Makes GtkFileChooserNative use the desktop's own dialog (KDE's on Plasma) via xdg-desktop-portal.
+os.environ["GTK_USE_PORTAL"] = "1"
+
 import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk, GdkPixbuf, Pango
-from gi.repository import GLib
+from gi.repository import GLib, Gio
 import inkex
+import removable_drive
+import shutil
+import subprocess
 from config_manager import ConfigManager
 from svg_parser import SVGParser
 from gcode_logic import GCodeLogic
@@ -23,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.3.1"
+SCRIPT_VERSION = "1.4.0"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -101,6 +108,11 @@ _THEME_RULES = [
     "entry.error { box-shadow: inset 0 0 0 2px #e5484d; }",
     # cards around the preview and text panels
     "box.card { border: 1px solid rgba(128, 128, 128, 0.35); border-radius: 8px; }",
+    # G-code template editors: a visible bordered well so each field reads as its own box
+    "scrolledwindow.well { border: 1px solid rgba(128, 128, 128, 0.5); border-radius: 8px; }",
+    "scrolledwindow.well:focus-within { border-color: " + ACCENT + "; }",
+    "textview.template text { background-color: rgba(128, 128, 128, 0.12); }",
+    "textview.template { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', monospace; font-size: 9.5pt; }",
     # text panels
     "textview.gcode { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', monospace; font-size: 9.5pt; }",
     "textview.logview { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', monospace; font-size: 9pt; }",
@@ -112,6 +124,10 @@ def _selection_rules(dark):
     sel_fg = "#ffffff" if dark else "#1b1405"
     rules = [f"{sel} {{ background-color: rgba(255, 176, 0, 0.45); color: {sel_fg}; }}"
              for sel in ("entry selection", "spinbutton selection", "textview text selection", "label selection")]
+    # In code panels a neutral selection keeps the syntax colors (amber/orange tokens) readable.
+    code_sel = "rgba(255, 255, 255, 0.17)" if dark else "rgba(0, 0, 0, 0.13)"
+    rules += [f"textview.{cls} text selection {{ background-color: {code_sel}; }}"
+              for cls in ("gcode", "template")]
     rules += [
         "menuitem:hover { background-color: rgba(255, 176, 0, 0.28); }",
         "row:selected { background-color: rgba(255, 176, 0, 0.35); }",
@@ -669,28 +685,41 @@ class CNCDialog(Gtk.Dialog):
         self.notebook.append_page(frame, Gtk.Label(label="Speeds & Limits"))
 
     def create_gcode_templates_tab(self):
-        """Creates the G-code Templates tab."""
-        main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        # NOTE: Syntax highlighting is not available in Gtk.TextView by default.
-        # For future improvement, consider using GtkSourceView for G-code syntax highlighting.
-        # Start G-code
-        frame_start, grid_start = self.create_frame("Start G-code", margin=5)
-        self.start_gcode_buffer = Gtk.TextBuffer()
-        self.start_gcode_view = Gtk.TextView(buffer=self.start_gcode_buffer, monospace=True)
-        scroll_start = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
-        scroll_start.add(self.start_gcode_view)
-        grid_start.attach(scroll_start, 0, 0, 1, 1)
-        
-        # End G-code
-        frame_end, grid_end = self.create_frame("End G-code", margin=5)
-        self.end_gcode_buffer = Gtk.TextBuffer()
-        self.end_gcode_view = Gtk.TextView(buffer=self.end_gcode_buffer, monospace=True)
-        scroll_end = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
-        scroll_end.add(self.end_gcode_view)
-        grid_end.attach(scroll_end, 0, 0, 1, 1)
+        """Creates the G-code Templates tab: two clearly separated editors with a placeholder hint."""
+        main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        main_vbox.set_border_width(18)
 
-        main_vbox.pack_start(frame_start, True, True, 0)
-        main_vbox.pack_start(frame_end, True, True, 0)
+        hint = Gtk.Label(xalign=0, wrap=True)
+        hint.set_markup(
+            '<span alpha="70%">Runs at the start and end of every job. Use settings as placeholders, '
+            'e.g. <tt>{servo_travel}</tt> or <tt>{servo_delay}</tt>; they are filled in when you generate.</span>')
+        main_vbox.pack_start(hint, False, False, 0)
+
+        def editor(title):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            box.set_margin_top(10)
+            heading = Gtk.Label(xalign=0)
+            heading.set_markup(f"<b>{title}</b>")
+            box.pack_start(heading, False, False, 0)
+            buf = Gtk.TextBuffer()
+            view = Gtk.TextView(buffer=buf, monospace=True)
+            view.get_style_context().add_class("template")
+            view.set_left_margin(10)
+            view.set_right_margin(10)
+            view.set_top_margin(8)
+            view.set_bottom_margin(8)
+            scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+            scroll.set_shadow_type(Gtk.ShadowType.NONE)
+            scroll.get_style_context().add_class("well")
+            scroll.set_min_content_height(120)
+            scroll.add(view)
+            box.pack_start(scroll, True, True, 0)
+            return box, buf, view
+
+        box_start, self.start_gcode_buffer, self.start_gcode_view = editor("Start G-code")
+        box_end, self.end_gcode_buffer, self.end_gcode_view = editor("End G-code")
+        main_vbox.pack_start(box_start, True, True, 0)
+        main_vbox.pack_start(box_end, True, True, 0)
         self.notebook.append_page(main_vbox, Gtk.Label(label="G-code Templates"))
 
     def create_home_tab(self):
@@ -1082,20 +1111,41 @@ class CNCDialog(Gtk.Dialog):
             logging.warning("Exporting G-code generated with older settings - press Generate to refresh it.")
         self.show_export_dialog(gcode_to_export, None) # Stats are not directly used in show_export_dialog
 
-    def show_export_dialog(self, gcode, stats): # stats parameter is kept for compatibility but not used
-        """Show a file save dialog and write the G-code to the selected file."""
-        # Use config manager to remember last export location and filename
-        last_export = self.config_manager.get_last_export_info()
-        dialog = Gtk.FileChooserDialog(
-            title="Export G-code",
-            transient_for=self,
-            action=Gtk.FileChooserAction.SAVE,
-        )
-        # Corrected: add_buttons expects pairs of (button_text, response_id)
-        dialog.add_buttons(
-            "_Cancel", Gtk.ResponseType.CANCEL,
-            "_Save", Gtk.ResponseType.OK
-        )
+    # ------------------------------------------------------------------ export
+    @staticmethod
+    def _dbus_name_available(name):
+        """True if a D-Bus service is running or can be started on demand."""
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+            def call(method, params, reply_type):
+                return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                     method, params, GLib.VariantType(reply_type),
+                                     Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+            return bool(call("NameHasOwner", GLib.Variant("(s)", (name,)), "(b)")
+                        or name in call("ListActivatableNames", None, "(as)"))
+        except Exception:
+            return False
+
+    def _choose_export_path(self, start_dir, filename):
+        """Asks where to save. Uses the desktop's own dialog: KDE's via the portal, else kdialog, else GTK's."""
+        if not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+        on_kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+        kdialog = shutil.which("kdialog")
+        if on_kde and kdialog and not self._dbus_name_available("org.freedesktop.impl.portal.desktop.kde"):
+            try:
+                result = subprocess.run(
+                    [kdialog, "--title", "Export G-code", "--getsavefilename",
+                     os.path.join(start_dir, filename), "*.gcode *.gc *.nc|G-code files\n*|All files"],
+                    capture_output=True, text=True)
+                return result.stdout.strip() or None  # exit code 1 / empty output means cancelled
+            except OSError as e:
+                logging.debug(f"kdialog failed, using the GTK dialog: {e}")
+
+        # GtkFileChooserNative goes through xdg-desktop-portal (GTK_USE_PORTAL=1), which shows
+        # the native KDE/GNOME dialog; without a portal it quietly falls back to GTK's own.
+        dialog = Gtk.FileChooserNative.new("Export G-code", self, Gtk.FileChooserAction.SAVE, "_Save", "_Cancel")
         gcode_filter = Gtk.FileFilter()
         gcode_filter.set_name("G-code (*.gcode, *.gc, *.nc)")
         for pattern in ("*.gcode", "*.gc", "*.nc"):
@@ -1105,25 +1155,107 @@ class CNCDialog(Gtk.Dialog):
         all_filter.add_pattern("*")
         dialog.add_filter(gcode_filter)
         dialog.add_filter(all_filter)
-        dialog.set_current_name(last_export.get('filename', 'output.gcode'))
-        dialog.set_current_folder(last_export.get('dir', os.path.expanduser('~')))
+        dialog.set_current_folder(start_dir)
+        dialog.set_current_name(filename)
         dialog.set_do_overwrite_confirmation(True)
         response = dialog.run()
-        if response == Gtk.ResponseType.OK:
-            filename = dialog.get_filename()
-            if filename:
-                if not os.path.splitext(filename)[1]:
-                    filename += ".gcode"
-                try:
-                    with open(filename, 'w') as f:
-                        f.write(gcode)
-                except OSError as e:
-                    logging.error(f"Could not write {filename}: {e}")
-                else:
-                    self.config_manager.save_last_export_info(os.path.dirname(filename), os.path.basename(filename))
-                    self.log_message(f"G-code exported to {filename}")
-        dialog.destroy() # Destroy the dialog after all dialog methods
-        
+        path = dialog.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+        dialog.destroy()
+        return path
+
+    def show_export_dialog(self, gcode, stats):  # stats kept for compatibility
+        """Asks where to save, writes the G-code, then shows the 'Exported' popup."""
+        last_export = self.config_manager.get_last_export_info()
+        filename = self._choose_export_path(last_export.get('dir', os.path.expanduser('~')),
+                                            last_export.get('filename', 'output.gcode'))
+        if not filename:
+            return
+        if not os.path.splitext(filename)[1]:
+            filename += ".gcode"
+        try:
+            with open(filename, 'w') as f:
+                f.write(gcode)
+                f.flush()
+                os.fsync(f.fileno())  # make sure it is really on the drive before anyone pulls it out
+        except OSError as e:
+            logging.error(f"Could not write {filename}: {e}")
+            return
+        self.config_manager.save_last_export_info(os.path.dirname(filename), os.path.basename(filename))
+        self.log_message(f"G-code exported to {filename}")
+        self._show_export_done(filename)
+
+    def _show_export_done(self, filename):
+        """Prusa-Slicer-style popup: where the file went, open its folder, eject a removable drive."""
+        drive = removable_drive.find_removable(filename)
+        dialog = Gtk.Dialog(title="G-code exported", transient_for=self, modal=True)
+        dialog.set_resizable(False)
+        area = dialog.get_content_area()
+        area.set_border_width(18)
+        area.set_spacing(10)
+
+        top = Gtk.Box(spacing=14)
+        top.pack_start(Gtk.Image.new_from_icon_name("emblem-ok-symbolic", Gtk.IconSize.DIALOG), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        title = Gtk.Label(xalign=0)
+        title.set_markup("<b>G-code exported</b>")
+        path_label = Gtk.Label(label=filename, xalign=0, selectable=True)
+        path_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        path_label.set_max_width_chars(48)
+        status = Gtk.Label(xalign=0, wrap=True)
+        status.set_max_width_chars(48)
+        if drive:
+            status.set_markup(f'<span alpha="70%">Saved to removable drive <b>{GLib.markup_escape_text(drive["label"])}</b></span>')
+        for w in (title, path_label, status):
+            text.pack_start(w, False, False, 0)
+        top.pack_start(text, True, True, 0)
+        area.pack_start(top, False, False, 0)
+
+        # Plain buttons (not response buttons) so Eject / Open Folder don't close the popup.
+        actions = dialog.get_action_area()
+        eject_btn = None
+        if drive and removable_drive.can_eject():
+            eject_btn = Gtk.Button(label=f"Eject {drive['label']}")
+            eject_btn.set_image(Gtk.Image.new_from_icon_name("media-eject-symbolic", Gtk.IconSize.BUTTON))
+            eject_btn.set_always_show_image(True)
+            actions.pack_start(eject_btn, False, False, 0)
+        folder_btn = Gtk.Button(label="Open Folder")
+        actions.pack_start(folder_btn, False, False, 0)
+        done_btn = dialog.add_button("Done", Gtk.ResponseType.CLOSE)
+        done_btn.get_style_context().add_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.CLOSE)
+
+        def open_folder(_btn):
+            uri = GLib.filename_to_uri(os.path.dirname(filename), None)
+            try:
+                Gtk.show_uri_on_window(self, uri, Gdk.CURRENT_TIME)
+            except GLib.Error as e:
+                logging.warning(f"Could not open the folder: {e.message}")
+        folder_btn.connect("clicked", open_folder)
+
+        def finished(ok, message):
+            if ok:
+                status.set_markup(f'<span foreground="#3dd13a"><b>Safe to remove</b> {GLib.markup_escape_text(drive["label"])}</span>')
+                folder_btn.set_sensitive(False)
+                self.log_message(f"Ejected {drive['label']}.")
+            else:
+                status.set_markup(f'<span foreground="#e5484d">Could not eject: {GLib.markup_escape_text(message)}</span>')
+                eject_btn.set_sensitive(True)
+            return False
+
+        def on_eject(_btn):
+            eject_btn.set_sensitive(False)
+            status.set_markup('<span alpha="70%">Ejecting...</span>')
+
+            def worker():
+                ok, message = removable_drive.eject(drive)
+                GLib.idle_add(finished, ok, message)
+            threading.Thread(target=worker, daemon=True).start()
+        if eject_btn:
+            eject_btn.connect("clicked", on_eject)
+
+        dialog.show_all()
+        dialog.run()
+        dialog.destroy()
 
     def on_save_default_clicked(self, widget):
         """Ask for confirmation, then save current config as the new default."""
@@ -1600,8 +1732,8 @@ class CNCDialog(Gtk.Dialog):
     PV_BED = (0.227, 0.247, 0.278)      # #3a3f47
     PV_BED_EDGE = (0.40, 0.43, 0.486)   # #666e7c
     PV_GRID = (0.278, 0.302, 0.341)     # #474d57
-    PV_CUT = (0.875, 0.89, 0.914)       # #dfe3e9
-    PV_SCORE = (1.0, 0.54, 0.49)        # #ff8a7e
+    PV_CUT = (0.737, 0.769, 0.816)      # #bcc4d0  soft steel (6:1 on the bed)
+    PV_SCORE = (0.89, 0.604, 0.565)     # #e39a90  muted coral (4.7:1 on the bed)
     PV_ACCENT = (0.96, 0.68, 0.13)      # margin outline / origin dot
     PV_X_ARROW = (1.0, 0.54, 0.49)
     PV_Y_ARROW = (0.30, 0.85, 0.54)
@@ -1753,7 +1885,9 @@ class CNCDialog(Gtk.Dialog):
 
         def draw_paths(paths, color):
             cr.set_source_rgb(*color)
-            cr.set_line_width(1.5 / (scale * self.gcode_preview_zoom)) # Adjust line width for zoom
+            cr.set_line_cap(1)   # cairo LINE_CAP_ROUND
+            cr.set_line_join(1)  # cairo LINE_JOIN_ROUND
+            cr.set_line_width(1.35 / (scale * self.gcode_preview_zoom)) # Adjust line width for zoom
             for path in paths:
                 for sub in path:
                     if not sub: continue

@@ -20,7 +20,7 @@ Requires Inkscape 1.x and PyGObject with GTK 3.
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+G | Generate G-code |
-| Ctrl+E | Export G-code |
+| Ctrl+E | Export G-code (native KDE save dialog, with an eject button for USB drives) |
 | Ctrl+0 | Fit view |
 
 The dashed red outline in the preview is the safety margin; generation fails with a clear message if anything falls outside it.
