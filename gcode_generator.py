@@ -22,7 +22,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.1.1"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -181,9 +181,17 @@ class CNCDialog(Gtk.Dialog):
             def __init__(self, dialog):
                 super().__init__()
                 self.dialog = dialog
+                self._last_info = None
 
             def emit(self, record):
                 msg = self.format(record)
+                # Auto-regeneration repeats the same info line on every settings change; show it once in a row
+                if record.levelno == logging.INFO:
+                    if msg == self._last_info:
+                        return
+                    self._last_info = msg
+                else:
+                    self._last_info = None
                 # Ensure log_message is called on the main GTK thread
                 GLib.idle_add(self.dialog.log_message, msg, record.levelname.lower())
 
@@ -200,7 +208,14 @@ class CNCDialog(Gtk.Dialog):
 
         # Redirect warnings to our logging system
         import warnings
+        here = os.path.dirname(os.path.abspath(__file__))
+
         def warning_to_log(message, category, filename, lineno, file=None, line=None):
+            # Deprecation notices from libraries (e.g. PyGObject's asyncio glue) are not actionable
+            # for the user; only show ones raised by this extension's own code.
+            if issubclass(category, (DeprecationWarning, PendingDeprecationWarning)) \
+                    and not os.path.abspath(str(filename)).startswith(here):
+                return
             logging.warning(f'{category.__name__}: {message} ({filename}:{lineno})')
         warnings.showwarning = warning_to_log
 
