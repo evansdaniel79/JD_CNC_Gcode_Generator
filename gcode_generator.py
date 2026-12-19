@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.4.3"
+SCRIPT_VERSION = "1.4.4"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -1282,34 +1282,6 @@ class CNCDialog(Gtk.Dialog):
         dialog.run()
         dialog.destroy()
 
-    def on_save_default_clicked(self, widget):
-        """Ask for confirmation, then save current config as the new default."""
-        dialog = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.YES_NO,
-            text="Save current settings as default?",
-        )
-        dialog.format_secondary_text("This will overwrite the default configuration for all future sessions.")
-        response = dialog.run()
-        dialog.destroy()
-        if response == Gtk.ResponseType.YES:
-            current_config = self.get_config_from_ui()
-            self.config_manager.save_default(current_config)
-            self.config_manager.save_config(current_config)  # Also update last used
-            self.default_config = current_config.copy()
-            confirm = Gtk.MessageDialog(
-                transient_for=self,
-                flags=0,
-                message_type=Gtk.MessageType.INFO,
-                buttons=Gtk.ButtonsType.OK,
-                text="Defaults Saved",
-            )
-            confirm.format_secondary_text("Your current settings have been saved as the new defaults.")
-            confirm.run()
-            confirm.destroy()
-
     def on_reset_defaults_clicked(self, widget):
         """Ask for confirmation, then reset UI to default config."""
         dialog = Gtk.MessageDialog(
@@ -1319,12 +1291,12 @@ class CNCDialog(Gtk.Dialog):
             buttons=Gtk.ButtonsType.YES_NO,
             text="Reset all settings to default?",
         )
-        dialog.format_secondary_text("This will revert all fields to the default configuration.")
+        dialog.format_secondary_text("This reverts every field to the factory settings. Changes are otherwise saved automatically.")
         response = dialog.run()
         dialog.destroy()
         if response == Gtk.ResponseType.YES:
             self.auto_save_enabled = False
-            self.config = self.config_manager.load_default()
+            self.config = self.config_manager.get_default_config()
             self.load_config_to_ui()
             self.auto_save_enabled = True
             # Optionally, save the reset config immediately
@@ -1464,11 +1436,8 @@ class CNCDialog(Gtk.Dialog):
         menu_button.set_relief(Gtk.ReliefStyle.NONE)
         menu_button.set_tooltip_text("More options")
         menu = Gtk.Menu()
-        save_default_item = Gtk.MenuItem(label="Save as Default")
-        save_default_item.connect("activate", self.on_save_default_clicked)
         reset_defaults_item = Gtk.MenuItem(label="Reset to Defaults")
         reset_defaults_item.connect("activate", self.on_reset_defaults_clicked)
-        menu.append(save_default_item)
         menu.append(reset_defaults_item)
         menu.show_all()
         menu_button.set_popup(menu)
