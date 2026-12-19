@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.4.0"
+SCRIPT_VERSION = "1.4.1"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -123,10 +123,12 @@ def _selection_rules(dark):
     """Replaces the theme's blue selection/hover highlight with the amber accent."""
     sel_fg = "#ffffff" if dark else "#1b1405"
     rules = [f"{sel} {{ background-color: rgba(255, 176, 0, 0.45); color: {sel_fg}; }}"
-             for sel in ("entry selection", "spinbutton selection", "textview text selection", "label selection")]
-    # In code panels a neutral selection keeps the syntax colors (amber/orange tokens) readable.
-    code_sel = "rgba(255, 255, 255, 0.17)" if dark else "rgba(0, 0, 0, 0.13)"
-    rules += [f"textview.{cls} text selection {{ background-color: {code_sel}; }}"
+             for sel in ("entry selection", "spinbutton selection", "textview.logview text selection",
+                         "label selection")]
+    # Code panels: only a translucent wash behind the text, no text color override, so every
+    # syntax color shows through the selection unchanged.
+    wash = "rgba(255, 255, 255, 0.20)" if dark else "rgba(0, 0, 0, 0.14)"
+    rules += [f"textview.{cls} text selection {{ background-color: {wash}; background-image: none; }}"
               for cls in ("gcode", "template")]
     rules += [
         "menuitem:hover { background-color: rgba(255, 176, 0, 0.28); }",
@@ -136,12 +138,29 @@ def _selection_rules(dark):
     return rules
 
 
+def _control_rules():
+    """Amber radio buttons and checkboxes (the theme draws them blue). Each rule is independent."""
+    dot = "#1b1405"
+    return [
+        f"radio:checked {{ background-image: radial-gradient(circle closest-side, {dot} 0%, {dot} 36%, "
+        f"rgba(0, 0, 0, 0) 42%); background-color: {ACCENT}; border-color: #d99500; }}",
+        "radio:checked { -gtk-icon-source: none; }",
+        f"radio:hover {{ border-color: {ACCENT}; }}",
+        f"check:checked, check:indeterminate {{ background-image: none; background-color: {ACCENT}; "
+        f"border-color: #d99500; color: {dot}; }}",
+        "check:checked { -gtk-icon-source: -gtk-icontheme('object-select-symbolic'); }",
+        f"check:hover {{ border-color: {ACCENT}; }}",
+        f"radio:focus, check:focus {{ outline-color: alpha({ACCENT}, 0.6); }}",
+        f"switch:checked {{ background-image: none; background-color: {ACCENT}; }}",
+    ]
+
+
 def _apply_theme(dark=True):
     """Applies the extension's look (accent color, rounded controls, tabs). Never fatal."""
     screen = Gdk.Screen.get_default()
     if screen is None:
         return
-    for rule in _THEME_RULES + _selection_rules(dark):
+    for rule in _THEME_RULES + _selection_rules(dark) + _control_rules():
         try:
             provider = Gtk.CssProvider()
             provider.load_from_data(rule.encode("utf-8"))
