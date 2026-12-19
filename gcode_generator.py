@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.5.0"
+SCRIPT_VERSION = "1.6.0"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -98,6 +98,8 @@ _THEME_RULES = [
     "border-color: #d99500; font-weight: 600; text-shadow: none; }",
     "button.suggested-action:hover { background-color: #ffc233; }",
     "button.suggested-action:active { background-color: #e69d00; }",
+    "button.suggested-action:disabled { background-image: none; background-color: rgba(128, 128, 128, 0.20); "
+    "color: rgba(128, 128, 128, 0.75); border-color: rgba(128, 128, 128, 0.30); }",
     f"button.stale {{ box-shadow: inset 0 0 0 2px {ACCENT}; }}",
     "button.copy-btn { padding: 4px 6px; min-height: 0; min-width: 0; background-image: none; "
     "background-color: rgba(128, 128, 128, 0.18); border-radius: 6px; }",
@@ -180,12 +182,36 @@ def _rounded_rect(cr, x, y, w, h, r):
     cr.close_path()
 
 
+def _rounded_rect_corners(cr, x, y, w, h, r, top=True, bottom=True):
+    """Rounded rectangle path where the top and/or bottom corners can be left square."""
+    import math
+    rt = r if top else 0
+    rb = r if bottom else 0
+    cr.new_sub_path()
+    if rt:
+        cr.arc(x + w - rt, y + rt, rt, -math.pi / 2, 0)
+    else:
+        cr.move_to(x + w, y)
+    if rb:
+        cr.arc(x + w - rb, y + h - rb, rb, 0, math.pi / 2)
+    else:
+        cr.line_to(x + w, y + h)
+    if rb:
+        cr.arc(x + rb, y + h - rb, rb, math.pi / 2, math.pi)
+    else:
+        cr.line_to(x, y + h)
+    if rt:
+        cr.arc(x + rt, y + rt, rt, math.pi, 3 * math.pi / 2)
+    else:
+        cr.line_to(x, y)
+    cr.close_path()
+
+
 class CNCDialog(Gtk.Dialog):
     def _initial_setup(self):
         """
         Performs initial auto-centering and G-code generation on startup.
         """
-        self.log_message(f"JD CNC G-code Generator v{SCRIPT_VERSION} loaded.", "info")
         self._auto_center_paths() # First, center the paths
         self._generate_gcode_from_current_paths() # Then, generate G-code from the centered paths
     """Main CNC Cutter Control Dialog class."""
@@ -209,7 +235,7 @@ class CNCDialog(Gtk.Dialog):
         self.config = self.config_manager.load_config()
         self.default_config = self.config_manager.load_default()
         
-        self.set_default_size(1200, 800)
+        self.set_default_size(1320, 860)
         self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
 
@@ -290,16 +316,14 @@ class CNCDialog(Gtk.Dialog):
                 self._last_info = None
 
             def emit(self, record):
-                msg = self.format(record)
-                # Auto-regeneration repeats the same info line on every settings change; show it once in a row
-                if record.levelno == logging.INFO:
-                    if msg == self._last_info:
-                        return
-                    self._last_info = msg
-                else:
-                    self._last_info = None
-                # Ensure log_message is called on the main GTK thread
-                GLib.idle_add(self.dialog.log_message, msg, record.levelname.lower())
+                # Only problems are shown (as a short notice under the preview); info chatter is dropped
+                if record.levelno < logging.WARNING:
+                    return
+                msg = record.getMessage()
+                if msg.startswith("Traceback"):
+                    return
+                # Ensure the notice is shown on the main GTK thread
+                GLib.idle_add(self.dialog.log_message, msg.splitlines()[0], record.levelname.lower())
 
         # Configure root logger to use our custom handler
         root_logger = logging.getLogger()
@@ -324,12 +348,6 @@ class CNCDialog(Gtk.Dialog):
                 return
             logging.warning(f'{category.__name__}: {message} ({filename}:{lineno})')
         warnings.showwarning = warning_to_log
-
-        # Setup tags for colored messages and store them as attributes
-        # These tags are created directly on the buffer and then reused.
-        self.info_tag = self.log_buffer.create_tag("info")  # theme default text color (works on light and dark)
-        self.warning_tag = self.log_buffer.create_tag("warning", foreground="#e8a317")
-        self.error_tag = self.log_buffer.create_tag("error", foreground="#e5484d", weight=600)
 
 
     def connect_auto_save(self):
@@ -774,6 +792,10 @@ class CNCDialog(Gtk.Dialog):
         self.gcode_preview.connect("button-press-event", self.on_gcode_preview_button_press)
         self.gcode_preview.connect("button-release-event", self.on_gcode_preview_button_release)
         self.gcode_preview.connect("motion-notify-event", self.on_gcode_preview_motion)
+        self.legend_strip = Gtk.DrawingArea()
+        self.legend_strip.set_size_request(-1, 36)
+        self.legend_strip.connect("draw", self.on_legend_draw)
+        preview_box.pack_start(self.legend_strip, False, False, 0)
         preview_box.pack_start(self.gcode_preview, True, True, 0)
 
         # Summary line under the preview: design size, path counts, length and estimated time
@@ -784,6 +806,8 @@ class CNCDialog(Gtk.Dialog):
         self.stats_label.set_margin_top(8)
         self.stats_label.set_margin_bottom(10)
         self.stats_label.set_valign(Gtk.Align.START)
+        self.stats_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.stats_label.set_lines(2)
         # Constant height: the text swaps between "Settings changed" and the stats, and a
         # one- vs two-line difference used to resize the preview (the flash on Generate).
         self.stats_label.set_size_request(-1, 44)
@@ -836,29 +860,6 @@ class CNCDialog(Gtk.Dialog):
         gcode_overlay.add_overlay(self.copy_button)
         gcode_card.pack_start(gcode_overlay, True, True, 0)
         right_vbox.pack_start(gcode_card, True, True, 0)
-
-        # Log panel
-        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        log_card.get_style_context().add_class("card")
-        self.log_buffer = Gtk.TextBuffer()
-        self.log_view = Gtk.TextView(buffer=self.log_buffer)
-        self.log_view.set_editable(False)
-        self.log_view.set_cursor_visible(False)
-        self.log_view.set_monospace(True)
-        self.log_view.get_style_context().add_class("logview")
-        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD)
-        self.log_view.set_left_margin(12)
-        self.log_view.set_right_margin(12)
-        self.log_view.set_top_margin(8)
-        self.log_view.set_bottom_margin(8)
-        log_scroll = Gtk.ScrolledWindow()
-        log_scroll.set_shadow_type(Gtk.ShadowType.NONE)
-        log_scroll.set_hexpand(True)
-        log_scroll.set_vexpand(True)
-        log_scroll.set_min_content_height(80)
-        log_scroll.add(self.log_view)
-        log_card.pack_start(log_scroll, True, True, 0)
-        right_vbox.pack_start(log_card, True, True, 0)
 
         top_hbox.pack_start(right_vbox, True, True, 0)
         main_vbox.pack_start(top_hbox, True, True, 0)
@@ -1104,18 +1105,28 @@ class CNCDialog(Gtk.Dialog):
 
 
     def log_message(self, msg, level="info"):
-        """
-        Inserts a message into the log Gtk.TextView with appropriate coloring.
-        """
-        end_iter = self.log_buffer.get_end_iter()
-        if level == "error":
-            self.log_buffer.insert_with_tags(end_iter, msg + '\n', self.error_tag)
-        elif level == "warning":
-            self.log_buffer.insert_with_tags(end_iter, msg + '\n', self.warning_tag)
-        else:
-            self.log_buffer.insert_with_tags(end_iter, msg + '\n', self.info_tag)
-        # Optionally, scroll to the end
-        self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0, 0)
+        """Problems pop up briefly under the preview; info messages are ignored."""
+        if level in ("error", "warning", "critical"):
+            self._toast(msg, "error" if level in ("error", "critical") else "warning")
+        return False
+
+    def _set_stats(self, markup):
+        """Sets the summary line under the preview (a visible notice keeps priority until it expires)."""
+        self._stats_markup = markup
+        if getattr(self, "_toast_timer", None) is None:
+            self.stats_label.set_markup(markup)
+
+    def _toast(self, msg, level="error"):
+        color = "#ff5c5c" if level == "error" else "#e8a317"
+        self.stats_label.set_markup(f'<span foreground="{color}"><b>{GLib.markup_escape_text(msg)}</b></span>')
+        if getattr(self, "_toast_timer", None) is not None:
+            GLib.source_remove(self._toast_timer)
+        self._toast_timer = GLib.timeout_add(7000, self._end_toast)
+
+    def _end_toast(self):
+        self._toast_timer = None
+        self.stats_label.set_markup(getattr(self, "_stats_markup", ""))
+        return False
 
     def on_export_clicked(self, widget):
         """Handler for the 'Export G-code' button."""
@@ -1773,12 +1784,11 @@ class CNCDialog(Gtk.Dialog):
         w, h = widget.get_allocated_width(), widget.get_allocated_height()
         # Rounded "workbench" canvas so the preview matches the card it sits in
         cr.save()
-        _rounded_rect(cr, 0, 0, w, h, 8)
+        _rounded_rect_corners(cr, 0, 0, w, h, 8, top=False, bottom=True)
         cr.clip()
         cr.set_source_rgb(*self._canvas_color())
         cr.paint()
         self._draw_preview_scene(widget, cr, w, h)
-        self._draw_preview_legend(cr)
         cr.restore()
 
     # Preview palette "Graphite": a lifted charcoal bed on the theme's own panel color, with soft
@@ -1817,13 +1827,18 @@ class CNCDialog(Gtk.Dialog):
             self._canvas_rgb = self._theme_color("theme_base_color") or self.PV_CANVAS
         return self._canvas_rgb
 
-    def _draw_preview_legend(self, cr):
-        """Small Cut / Score key in the top-left of the preview."""
+    def on_legend_draw(self, widget, cr):
+        """Header strip above the preview: Cut / Score key, and the out-of-bounds badge on the right."""
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
         cr.save()
+        _rounded_rect_corners(cr, 0, 0, w, h, 8, top=True, bottom=False)
+        cr.clip()
+        cr.set_source_rgb(*self._canvas_color())
+        cr.paint()
         cr.select_font_face("Sans", 0, 0)
         cr.set_font_size(12)
         text_rgb = (0.85, 0.88, 0.93) if self._theme_is_dark() else (0.15, 0.16, 0.18)
-        x, y = 14, 24
+        x, y = 14, h / 2 + 4
         for color, text in ((self.PV_CUT, "Cut"), (self.PV_SCORE, "Score")):
             # swatch in the bed color so the line color reads the way it does on the bed
             _rounded_rect(cr, x, y - 13, 26, 16, 4)
@@ -1837,17 +1852,25 @@ class CNCDialog(Gtk.Dialog):
             cr.set_source_rgb(*text_rgb)
             cr.move_to(x + 33, y)
             cr.show_text(text)
-            x += 33 + cr.text_extents(text).x_advance + 18
+            x += 33 + cr.text_extents(text).x_advance + 22
         if getattr(self, "_preview_oob", False):
             label = "Outside the cutting area"
             ext = cr.text_extents(label)
-            _rounded_rect(cr, 14, y + 10, ext.x_advance + 24, 22, 11)
+            bw = ext.x_advance + 24
+            _rounded_rect(cr, w - bw - 12, (h - 22) / 2, bw, 22, 11)
             cr.set_source_rgba(*self.PV_BAD, 0.95)
             cr.fill()
             cr.set_source_rgb(1, 1, 1)
-            cr.move_to(26, y + 25)
+            cr.move_to(w - bw, y)
             cr.show_text(label)
         cr.restore()
+
+    def _set_oob(self, bad):
+        """Records out-of-bounds state and repaints the header badge when it changes."""
+        if bad != getattr(self, "_preview_oob", False):
+            self._preview_oob = bad
+            if hasattr(self, "legend_strip"):
+                self.legend_strip.queue_draw()
 
     def _draw_preview_scene(self, widget, cr, w, h):
         config = self.get_config_from_ui()
@@ -1946,12 +1969,12 @@ class CNCDialog(Gtk.Dialog):
 
         # Only draw toolpaths if G-code has been generated
         if not self.gcode_generated or self.generated_cut_paths is None:
-            self._preview_oob = False
+            self._set_oob(False)
             cr.restore()
             return
 
         bad = self._paths_out_of_bounds(bed_w, bed_h, margin)
-        self._preview_oob = bad
+        self._set_oob(bad)
 
         def draw_paths(paths, color):
             cr.set_source_rgb(*(self.PV_BAD if bad else color))
@@ -2179,8 +2202,6 @@ class CNCDialog(Gtk.Dialog):
                 return  # already flagged; avoids re-laying-out the label on every drag event
             self._stale = True
             self.generate_button.get_style_context().add_class("stale")
-            self.stats_label.set_markup(
-                '<span foreground="#e8a317"><b>Changes not applied</b> - press Generate (Ctrl+G) to update the G-code before exporting.</span>')
         self._update_export_state()
 
     def _has_gcode(self):
@@ -2205,7 +2226,7 @@ class CNCDialog(Gtk.Dialog):
     def _update_stats(self, stats, cut_paths, score_paths):
         """Shows design size, path counts, length and estimated time under the preview."""
         if not stats:
-            self.stats_label.set_text("")
+            self._set_stats("")
             return
         points = [pt for plist in (cut_paths or [], score_paths or [])
                   for path in plist for sub in path for pt in sub]
@@ -2223,7 +2244,7 @@ class CNCDialog(Gtk.Dialog):
         else:
             time_text = f"{seconds // 60}m {seconds % 60:02d}s"
         parts.append(f'<span alpha="60%">Est. time</span> <b>{time_text}</b>')
-        self.stats_label.set_markup('  <span alpha="35%">|</span>  '.join(parts))
+        self._set_stats('  <span alpha="35%">|</span>  '.join(parts))
 
     def _apply_tooltips(self):
         """Adds short explanations to the settings fields."""
