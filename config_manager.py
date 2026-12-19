@@ -117,7 +117,6 @@ class ConfigManager:
             "z_stepper_cut_height": "-2.0",
             "z_stepper_score_height": "-0.5",
             "z_stepper_travel_height": "5.0",
-            "spindle_speed": "10000",
         }
 
     def get_last_export_info(self):

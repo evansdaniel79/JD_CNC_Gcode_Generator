@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.4.2"
+SCRIPT_VERSION = "1.4.3"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -356,7 +356,7 @@ class CNCDialog(Gtk.Dialog):
                       self.servo_score_entry, self.servo_cut_entry, self.servo_travel_entry,
                       self.servo_delay_entry, self.tool_offset_x_entry, self.tool_offset_y_entry,
                       self.tool_diameter_entry, self.travel_speed_entry, self.z_plunge_speed_entry, self.z_raise_speed_entry, self.cutting_speed_entry, self.scoring_speed_entry,
-                      self.safety_margin_entry, self.spindle_speed_entry,
+                      self.safety_margin_entry,
                       self.z_stepper_cut_entry, self.z_stepper_score_entry, self.z_stepper_travel_entry]:
             entry.connect("changed", auto_save)
             entry.connect("focus-out-event", entry_commit_handler)
@@ -657,18 +657,6 @@ class CNCDialog(Gtk.Dialog):
         self.tool_diameter_entry = Gtk.Entry()
         grid.attach(self.tool_diameter_entry, 1, row, 1, 1)
         grid.attach(Gtk.Label(label="mm"), 2, row, 1, 1)
-        row += 1
-        # Spindle Section Header
-        spindle_label = Gtk.Label()
-        spindle_label.set_markup('<b>Spindle</b>')
-        spindle_label.set_halign(Gtk.Align.START)
-        grid.attach(spindle_label, 0, row, 3, 1)
-        row += 1
-        # Spindle Speed
-        grid.attach(Gtk.Label(label="Spindle Speed"), 0, row, 1, 1)
-        self.spindle_speed_entry = Gtk.Entry()
-        grid.attach(self.spindle_speed_entry, 1, row, 1, 1)
-        grid.attach(Gtk.Label(label="RPM"), 2, row, 1, 1)
         row += 1
 
         self.notebook.append_page(frame, Gtk.Label(label="Tool Options"))
@@ -1409,7 +1397,6 @@ class CNCDialog(Gtk.Dialog):
         if hasattr(self, "z_stepper_score_entry"): self.z_stepper_score_entry.set_text(c.get("z_stepper_score_height", "10"))
         if hasattr(self, "z_stepper_travel_entry"): self.z_stepper_travel_entry.set_text(c.get("z_stepper_travel_height", "5.0"))
         # Spindle Speed
-        self.spindle_speed_entry.set_text(c.get("spindle_speed", "10000"))
         # Units and additional settings
         if hasattr(self, "units_combo"): self.units_combo.set_active(int(c.get("units", 0)))
         if hasattr(self, "plunge_speed_entry"): self.plunge_speed_entry.set_text(c.get("plunge_speed", "500"))
@@ -1463,7 +1450,6 @@ class CNCDialog(Gtk.Dialog):
         config["z_stepper_travel_height"] = self.z_stepper_travel_entry.get_text() if hasattr(self, "z_stepper_travel_entry") else "5.0"
         config["z_stepper_score_height"] = self.z_stepper_score_entry.get_text() if hasattr(self, "z_stepper_score_entry") else "10"
         # Spindle Speed
-        config["spindle_speed"] = self.spindle_speed_entry.get_text()
         # Additional settings
         config["units"] = getattr(self, "units_combo", None).get_active() if hasattr(self, "units_combo") else 0
         config["plunge_speed"] = getattr(self, "plunge_speed_entry", None).get_text() if hasattr(self, "plunge_speed_entry") else "500"
@@ -2190,7 +2176,6 @@ class CNCDialog(Gtk.Dialog):
             self.servo_cut_entry: "Servo angle (0-180) while cutting.",
             self.servo_travel_entry: "Servo angle (0-180) for travel moves.",
             self.servo_delay_entry: "Dwell after each servo move, in ms (blank = 200).",
-            self.spindle_speed_entry: "Informational - not written to the G-code.",
             self.generate_button: "Rebuild the G-code from the current settings (Ctrl+G).",
             self.export_button: "Save the G-code to a file (Ctrl+E).",
             self.gcode_preview: "Drag the design to move it. Scroll to zoom, middle-drag to pan.",
