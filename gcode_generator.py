@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.4.4"
+SCRIPT_VERSION = "1.5.0"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -219,16 +219,7 @@ class CNCDialog(Gtk.Dialog):
         # Notebook for tabbed interface
         self.notebook = Gtk.Notebook()
         self.notebook.set_hexpand(True)
-        # Overlay for notebook and hamburger menu
-        overlay = Gtk.Overlay()
-        overlay.add(self.notebook)
-        menu_button = self._create_hamburger_menu()
-        overlay.add_overlay(menu_button)
-        menu_button.set_halign(Gtk.Align.END)
-        menu_button.set_valign(Gtk.Align.START)
-        menu_button.set_margin_top(2)
-        menu_button.set_margin_end(2)
-        main_box.pack_start(overlay, True, True, 0)
+        main_box.pack_start(self.notebook, True, True, 0)
         self.get_content_area().add(main_box)
 
         # Create and add all the tabs from your outline
@@ -348,6 +339,7 @@ class CNCDialog(Gtk.Dialog):
                 self._validate_ui()
                 current_config = self.get_config_from_ui()
                 self.config_manager.save_config(current_config)
+                self._sync_position_fields()
                 self._mark_stale()
         # Entry fields
         def entry_commit_handler(entry, *args):
@@ -791,6 +783,11 @@ class CNCDialog(Gtk.Dialog):
         self.stats_label.set_margin_end(12)
         self.stats_label.set_margin_top(8)
         self.stats_label.set_margin_bottom(10)
+        self.stats_label.set_valign(Gtk.Align.START)
+        # Constant height: the text swaps between "Settings changed" and the stats, and a
+        # one- vs two-line difference used to resize the preview (the flash on Generate).
+        self.stats_label.set_size_request(-1, 44)
+        preview_box.pack_start(self._build_position_bar(), False, False, 0)
         preview_box.pack_start(self.stats_label, False, False, 0)
         top_hbox.pack_start(preview_frame, True, True, 0)
 
@@ -925,6 +922,7 @@ class CNCDialog(Gtk.Dialog):
         self.progress_animating = True
         self.progress_haze.show()
         self.generate_button.set_sensitive(False)
+        self._update_export_state()
         # Disable auto center button during generation
         self.auto_center_button.set_sensitive(False) 
         self._progress_tick()
@@ -933,6 +931,7 @@ class CNCDialog(Gtk.Dialog):
         self.progress_animating = False
         self.progress_haze.hide()
         self.generate_button.set_sensitive(True)
+        self._update_export_state()
         # Re-enable auto center button after generation
         self.auto_center_button.set_sensitive(True) 
         self.progress_fraction = 0.0
@@ -969,6 +968,8 @@ class CNCDialog(Gtk.Dialog):
             self.gcode_generated = True
             self.gcode_preview_zoom = 1.0
             self.gcode_preview_offset = [0, 0]
+            self._sync_position_fields()
+            self._mark_stale()
             GLib.idle_add(self.gcode_preview.queue_draw)
             logging.info("Objects centered on bed.")
         except Exception as e:
@@ -1017,6 +1018,7 @@ class CNCDialog(Gtk.Dialog):
             # Reset pan and zoom so the preview is centered and fits the bed
             self.gcode_preview_zoom = 1.0
             self.gcode_preview_offset = [0, 0]
+            self._sync_position_fields()
 
             GLib.idle_add(self.gcode_preview.queue_draw) # Redraw preview with centered paths
             logging.info("Objects centered.")
@@ -1133,7 +1135,8 @@ class CNCDialog(Gtk.Dialog):
             return
 
         if self._stale:
-            logging.warning("Exporting G-code generated with older settings - press Generate to refresh it.")
+            logging.warning("Settings or the design changed since the last Generate - press Generate before exporting.")
+            return
         self.show_export_dialog(gcode_to_export, None) # Stats are not directly used in show_export_dialog
 
     # ------------------------------------------------------------------ export
@@ -1282,37 +1285,6 @@ class CNCDialog(Gtk.Dialog):
         dialog.run()
         dialog.destroy()
 
-    def on_reset_defaults_clicked(self, widget):
-        """Ask for confirmation, then reset UI to default config."""
-        dialog = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.YES_NO,
-            text="Reset all settings to default?",
-        )
-        dialog.format_secondary_text("This reverts every field to the factory settings. Changes are otherwise saved automatically.")
-        response = dialog.run()
-        dialog.destroy()
-        if response == Gtk.ResponseType.YES:
-            self.auto_save_enabled = False
-            self.config = self.config_manager.get_default_config()
-            self.load_config_to_ui()
-            self.auto_save_enabled = True
-            # Optionally, save the reset config immediately
-            current_config = self.get_config_from_ui()
-            self.config_manager.save_config(current_config)
-            confirm = Gtk.MessageDialog(
-                transient_for=self,
-                flags=0,
-                message_type=Gtk.MessageType.INFO,
-                buttons=Gtk.ButtonsType.OK,
-                text="Defaults Restored",
-            )
-            confirm.format_secondary_text("All fields have been reset to the default configuration.")
-            confirm.run()
-            confirm.destroy()
-
     def on_dialog_close(self, widget):
         """Saves configuration when the dialog is closed."""
         current_config = self.get_config_from_ui()
@@ -1428,20 +1400,6 @@ class CNCDialog(Gtk.Dialog):
         config["score_line_color"] = getattr(self, "score_line_color", None) if hasattr(self, "score_line_color") else "#00FF00"
         config["cut_line_color"] = getattr(self, "cut_line_color", None) if hasattr(self, "cut_line_color") else "#FF0000"
         return config
-
-    def _create_hamburger_menu(self):
-        menu_button = Gtk.MenuButton()
-        menu_button.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
-        menu_button.set_always_show_image(True)
-        menu_button.set_relief(Gtk.ReliefStyle.NONE)
-        menu_button.set_tooltip_text("More options")
-        menu = Gtk.Menu()
-        reset_defaults_item = Gtk.MenuItem(label="Reset to Defaults")
-        reset_defaults_item.connect("activate", self.on_reset_defaults_clicked)
-        menu.append(reset_defaults_item)
-        menu.show_all()
-        menu_button.set_popup(menu)
-        return menu_button
 
     def on_gcode_preview_scroll(self, widget, event):
         # This handles zooming the view
@@ -1646,6 +1604,8 @@ class CNCDialog(Gtk.Dialog):
 
                 self.drag_last_mouse_x = event.x
                 self.drag_last_mouse_y = event.y
+                self._sync_position_fields()
+                self._mark_stale()
                 self.gcode_preview.queue_draw()
         return True
 
@@ -1664,6 +1624,108 @@ class CNCDialog(Gtk.Dialog):
             new_paths.append(new_subpaths)
         return new_paths
 
+    # ------------------------------------------------------------ object position
+    def _origin_frame(self, config):
+        """Origin point and axis directions in preview coordinates: (ox, oy, x_dir, y_dir)."""
+        try:
+            bed_w = float(config.get("bed_width", 300))
+            bed_h = float(config.get("bed_height", 200))
+        except (TypeError, ValueError):
+            bed_w, bed_h = 300.0, 200.0
+        return {
+            "front_left": (0, bed_h, 1, -1),
+            "front_right": (bed_w, bed_h, -1, -1),
+            "center": (bed_w / 2, bed_h / 2, 1, -1),
+            "back_left": (0, 0, 1, 1),
+            "back_right": (bed_w, 0, -1, 1),
+        }.get(config.get("origin_point", "front_left"), (0, bed_h, 1, -1))
+
+    def _paths_bbox(self):
+        """(min_x, max_x, min_y, max_y) of every cut and score point, or None."""
+        pts = [pt for plist in (self.generated_cut_paths or [], self.generated_score_paths or [])
+               for path in plist for sub in path for pt in sub]
+        if not pts:
+            return None
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return min(xs), max(xs), min(ys), max(ys)
+
+    def _build_position_bar(self):
+        """Clean 'Position  X [ ] mm  Y [ ] mm' row under the preview."""
+        bar = Gtk.Box(spacing=8)
+        bar.set_margin_start(12)
+        bar.set_margin_end(12)
+        bar.set_margin_top(8)
+        title = Gtk.Label()
+        title.set_markup('<span alpha="60%">Position</span>')
+        bar.pack_start(title, False, False, 0)
+        self._updating_position = False
+        self.pos_spins = {}
+        for axis in ("X", "Y"):
+            lbl = Gtk.Label()
+            lbl.set_markup(f"<b>{axis}</b>")
+            bar.pack_start(lbl, False, False, 0)
+            adj = Gtk.Adjustment(value=0, lower=-100000, upper=100000, step_increment=1, page_increment=10)
+            spin = Gtk.SpinButton(adjustment=adj, digits=1)
+            spin.set_numeric(True)
+            spin.set_width_chars(8)
+            spin.set_tooltip_text(f"{axis} position of the design's center, in machine coordinates "
+                                  f"(measured from the origin point). Enter a value or use the arrows.")
+            spin.connect("value-changed", self._on_position_changed)
+            bar.pack_start(spin, False, False, 0)
+            unit = Gtk.Label()
+            unit.set_markup('<span alpha="60%">mm</span>')
+            bar.pack_start(unit, False, False, 6 if axis == "X" else 0)
+            self.pos_spins[axis] = spin
+        return bar
+
+    def _sync_position_fields(self):
+        """Shows the design's current center (machine coordinates) in the X/Y fields."""
+        if not hasattr(self, "pos_spins"):
+            return
+        box = self._paths_bbox()
+        self._updating_position = True
+        try:
+            for spin in self.pos_spins.values():
+                spin.set_sensitive(box is not None)
+            if box is None:
+                return
+            ox, oy, xd, yd = self._origin_frame(self.get_config_from_ui())
+            cx, cy = (box[0] + box[1]) / 2, (box[2] + box[3]) / 2
+            self.pos_spins["X"].set_value(round((cx - ox) * xd, 1))
+            self.pos_spins["Y"].set_value(round((cy - oy) * yd, 1))
+        finally:
+            self._updating_position = False
+
+    def _on_position_changed(self, spin):
+        """Moves the design so its center lands on the typed X/Y."""
+        if self._updating_position:
+            return
+        box = self._paths_bbox()
+        if box is None:
+            return
+        ox, oy, xd, yd = self._origin_frame(self.get_config_from_ui())
+        cx, cy = (box[0] + box[1]) / 2, (box[2] + box[3]) / 2
+        dx = (self.pos_spins["X"].get_value() - (cx - ox) * xd) * xd
+        dy = (self.pos_spins["Y"].get_value() - (cy - oy) * yd) * yd
+        if abs(dx) < 0.05 and abs(dy) < 0.05:
+            return
+        self.generated_cut_paths = self._translate_paths(self.generated_cut_paths, dx, dy)
+        self.generated_score_paths = self._translate_paths(self.generated_score_paths, dx, dy)
+        self._mark_stale()
+        self.gcode_preview.queue_draw()
+
+    def _paths_out_of_bounds(self, bed_w, bed_h, margin):
+        """True if any point is outside the safe area. Cached per path set and bed settings."""
+        key = (id(self.generated_cut_paths), id(self.generated_score_paths), bed_w, bed_h, margin)
+        if getattr(self, "_oob_key", None) == key:
+            return self._oob_value
+        box = self._paths_bbox()
+        value = bool(box) and not (box[0] >= margin and box[1] <= bed_w - margin
+                                   and box[2] >= margin and box[3] <= bed_h - margin)
+        self._oob_key, self._oob_value = key, value
+        return value
+
     def set_gcode_text(self, gcode, stats=None, cut_paths=None, score_paths=None):
         self._skip_highlight = True   # we highlight explicitly below; don't let "changed" schedule a second pass
         self.gcode_text_buffer.set_text(gcode)
@@ -1681,6 +1743,8 @@ class CNCDialog(Gtk.Dialog):
             self.generated_cut_paths = None
             self.generated_score_paths = None
             self.gcode_generated = False
+        self._sync_position_fields()
+        self._update_export_state()
         self.gcode_preview.queue_draw()
 
     def center_paths_on_bed(self, cut_paths, score_paths, bed_w, bed_h, margin=0):
@@ -1730,6 +1794,7 @@ class CNCDialog(Gtk.Dialog):
     PV_X_ARROW = (1.0, 0.54, 0.49)
     PV_Y_ARROW = (0.30, 0.85, 0.54)
     PV_OUTLINE = (0.09, 0.10, 0.12)     # thin outline around the origin dot
+    PV_BAD = (1.0, 0.16, 0.16)          # #ff2929  every line turns this when the design is out of bounds
 
     def _theme_color(self, name):
         """Looks up a named GTK theme color as an (r, g, b) tuple, or None."""
@@ -1773,6 +1838,15 @@ class CNCDialog(Gtk.Dialog):
             cr.move_to(x + 33, y)
             cr.show_text(text)
             x += 33 + cr.text_extents(text).x_advance + 18
+        if getattr(self, "_preview_oob", False):
+            label = "Outside the cutting area"
+            ext = cr.text_extents(label)
+            _rounded_rect(cr, 14, y + 10, ext.x_advance + 24, 22, 11)
+            cr.set_source_rgba(*self.PV_BAD, 0.95)
+            cr.fill()
+            cr.set_source_rgb(1, 1, 1)
+            cr.move_to(26, y + 25)
+            cr.show_text(label)
         cr.restore()
 
     def _draw_preview_scene(self, widget, cr, w, h):
@@ -1872,14 +1946,18 @@ class CNCDialog(Gtk.Dialog):
 
         # Only draw toolpaths if G-code has been generated
         if not self.gcode_generated or self.generated_cut_paths is None:
+            self._preview_oob = False
             cr.restore()
             return
 
+        bad = self._paths_out_of_bounds(bed_w, bed_h, margin)
+        self._preview_oob = bad
+
         def draw_paths(paths, color):
-            cr.set_source_rgb(*color)
+            cr.set_source_rgb(*(self.PV_BAD if bad else color))
             cr.set_line_cap(1)   # cairo LINE_CAP_ROUND
             cr.set_line_join(1)  # cairo LINE_JOIN_ROUND
-            cr.set_line_width(1.35 / (scale * self.gcode_preview_zoom)) # Adjust line width for zoom
+            cr.set_line_width((1.8 if bad else 1.35) / (scale * self.gcode_preview_zoom)) # Adjust line width for zoom
             for path in paths:
                 for sub in path:
                     if not sub: continue
@@ -2042,6 +2120,7 @@ class CNCDialog(Gtk.Dialog):
 
     def _on_gcode_buffer_changed(self, buf):
         """Re-highlights shortly after the user stops typing in the G-code panel."""
+        self._update_export_state()
         if self._skip_highlight:
             return
         if self._highlight_timer is not None:
@@ -2095,11 +2174,33 @@ class CNCDialog(Gtk.Dialog):
 
     def _mark_stale(self):
         """Tells the user the G-code no longer matches the settings."""
-        if getattr(self, "gcode_generated", False) and hasattr(self, "stats_label"):
+        if self._has_gcode() and hasattr(self, "stats_label"):
+            if self._stale:
+                return  # already flagged; avoids re-laying-out the label on every drag event
             self._stale = True
             self.generate_button.get_style_context().add_class("stale")
             self.stats_label.set_markup(
-                '<span foreground="#e8a317"><b>Settings changed</b> - press Generate (Ctrl+G) to update the G-code.</span>')
+                '<span foreground="#e8a317"><b>Changes not applied</b> - press Generate (Ctrl+G) to update the G-code before exporting.</span>')
+        self._update_export_state()
+
+    def _has_gcode(self):
+        buf = getattr(self, "gcode_text_buffer", None)
+        return buf is not None and buf.get_char_count() > 0
+
+    def _update_export_state(self):
+        """Export is only available when the G-code matches the current design and settings."""
+        btn = getattr(self, "export_button", None)
+        if btn is None:
+            return
+        busy = getattr(self, "progress_animating", False)
+        ready = self._has_gcode() and not self._stale and not busy
+        btn.set_sensitive(ready)
+        if self._stale:
+            btn.set_tooltip_text("Something changed since the last Generate - press Generate first (Ctrl+G).")
+        elif not self._has_gcode():
+            btn.set_tooltip_text("Generate G-code first (Ctrl+G).")
+        else:
+            btn.set_tooltip_text("Save the G-code to a file (Ctrl+E).")
 
     def _update_stats(self, stats, cut_paths, score_paths):
         """Shows design size, path counts, length and estimated time under the preview."""
@@ -2146,7 +2247,6 @@ class CNCDialog(Gtk.Dialog):
             self.servo_travel_entry: "Servo angle (0-180) for travel moves.",
             self.servo_delay_entry: "Dwell after each servo move, in ms (blank = 200).",
             self.generate_button: "Rebuild the G-code from the current settings (Ctrl+G).",
-            self.export_button: "Save the G-code to a file (Ctrl+E).",
             self.gcode_preview: "Drag the design to move it. Scroll to zoom, middle-drag to pan.",
             self.auto_center_button: "Center the design on the bed.",
         }

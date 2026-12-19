@@ -27,4 +27,4 @@ The dashed red outline in the preview is the safety margin; generation fails wit
 
 ## Settings
 
-Settings are saved automatically to `~/.config/inkscape/extensions/JD_CNC_Gcode_Generator/`. The hamburger menu can save or restore defaults. Start and end G-code templates support `{placeholders}` for any setting (for example `{servo_travel}`); other braces are left untouched.
+Settings are saved automatically to `~/.config/inkscape/extensions/JD_CNC_Gcode_Generator/`. Export stays greyed out until you press Generate after any change. Type exact coordinates under the preview to move the design (the preview turns red if it leaves the cutting area). Start and end G-code templates support `{placeholders}` for any setting (for example `{servo_travel}`); other braces are left untouched.
