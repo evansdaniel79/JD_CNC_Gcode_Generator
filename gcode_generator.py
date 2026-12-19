@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.4.1"
+SCRIPT_VERSION = "1.4.2"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -248,6 +248,16 @@ class CNCDialog(Gtk.Dialog):
         self.queue_resize()
         self.queue_draw()
         self.notebook.set_current_page(0)
+        # Don't auto-select the first field's text when a tab opens or the window appears:
+        # GTK selects-all on focus by default, and focus lands on the first entry of a page.
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            try:
+                settings.set_property("gtk-entry-select-on-focus", False)
+            except Exception:
+                pass
+        self.notebook.connect("switch-page", lambda nb, page, num: GLib.idle_add(self._clear_page_focus))
+        GLib.idle_add(self._clear_page_focus)
         self.auto_save_enabled = True
         self.connect_auto_save()
         self._apply_tooltips()
@@ -358,6 +368,14 @@ class CNCDialog(Gtk.Dialog):
         # Text buffers
         self.start_gcode_buffer.connect("changed", auto_save)
         self.end_gcode_buffer.connect("changed", auto_save)
+
+    def _clear_page_focus(self):
+        """Puts focus on the tab strip instead of the first text field, with nothing highlighted."""
+        try:
+            self.notebook.grab_focus()
+        except Exception:
+            pass
+        return False
 
     def create_frame(self, label, margin=18):
         """Helper to create a borderless, roomy container for a settings tab."""
