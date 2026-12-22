@@ -30,7 +30,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.6.0"
+SCRIPT_VERSION = "1.7.0"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -110,9 +110,28 @@ _THEME_RULES = [
     "entry.error { box-shadow: inset 0 0 0 2px #e5484d; }",
     # cards around the preview and text panels
     "box.card { border: 1px solid rgba(128, 128, 128, 0.35); border-radius: 8px; }",
+    # in-app notifications (toasts)
+    "box.toast { background-color: rgba(30, 34, 42, 0.97); border: 1px solid rgba(255, 255, 255, 0.10); "
+    "border-radius: 10px; padding: 9px 8px 9px 14px; }",
+    "box.toast label { color: #e6eaf0; }",
+    "box.toast-success { box-shadow: inset 4px 0 0 #3dd13a; }",
+    "box.toast-error { box-shadow: inset 4px 0 0 #ff5c5c; }",
+    "box.toast-warning { box-shadow: inset 4px 0 0 #e8a317; }",
+    "box.toast-info { box-shadow: inset 4px 0 0 #5aa9ff; }",
+    "box.toast-success image { color: #3dd13a; }",
+    "box.toast-error image { color: #ff6b6b; }",
+    "box.toast-warning image { color: #f0b429; }",
+    "box.toast-info image { color: #5aa9ff; }",
+    "box.toast button { background-image: none; background-color: transparent; border-color: transparent; "
+    "box-shadow: none; text-shadow: none; min-height: 0; min-width: 0; }",
+    "box.toast button.toast-action { background-color: rgba(255, 176, 0, 0.16); color: #ffc233; "
+    "border-radius: 6px; padding: 4px 10px; font-weight: 600; }",
+    "box.toast button.toast-action:hover { background-color: rgba(255, 176, 0, 0.30); }",
+    "box.toast button.toast-action:disabled { background-color: rgba(255, 255, 255, 0.06); color: rgba(255, 255, 255, 0.4); }",
+    "box.toast button.toast-close { color: #9aa3b2; padding: 3px; border-radius: 6px; }",
+    "box.toast button.toast-close:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.12); }",
     # G-code template editors: a visible bordered well so each field reads as its own box
     "scrolledwindow.well { border: 1px solid rgba(128, 128, 128, 0.5); border-radius: 8px; }",
-    "scrolledwindow.well:focus-within { border-color: " + ACCENT + "; }",
     "textview.template text { background-color: rgba(128, 128, 128, 0.12); }",
     "textview.template { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', monospace; font-size: 9.5pt; }",
     # text panels
@@ -162,12 +181,26 @@ def _apply_theme(dark=True):
     screen = Gdk.Screen.get_default()
     if screen is None:
         return
-    for rule in _THEME_RULES + _selection_rules(dark) + _control_rules():
+    rules = _THEME_RULES + _selection_rules(dark) + _control_rules()
+    # Fast path: one provider for everything (each extra provider costs startup time)
+    errors = []
+    try:
+        provider = Gtk.CssProvider()
+        provider.connect("parsing-error", lambda prov, section, err: errors.append(str(err)))
+        provider.load_from_data("\n".join(rules).encode("utf-8"))
+        if not errors:
+            Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            return
+    except Exception as e:
+        errors.append(str(e))
+    logging.debug(f"Combined CSS had problems ({errors[:3]}); loading rule by rule")
+    # Slow path: so one rule this GTK version doesn't understand can't discard the whole theme
+    for rule in rules:
         try:
             provider = Gtk.CssProvider()
             provider.load_from_data(rule.encode("utf-8"))
             Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        except Exception as e:  # GLib.Error on a rule this GTK version doesn't understand
+        except Exception as e:
             logging.debug(f"Skipped CSS rule ({e}): {rule}")
 
 
@@ -207,13 +240,171 @@ def _rounded_rect_corners(cr, x, y, w, h, r, top=True, bottom=True):
     cr.close_path()
 
 
+class _Toast:
+    """One in-app notification: icon, message, optional action buttons, an X, auto-dismiss.
+
+    The countdown pauses while the mouse is over the toast or while an action is running.
+    """
+    ICONS = {"success": "emblem-ok-symbolic", "error": "dialog-error-symbolic",
+             "warning": "dialog-warning-symbolic", "info": "dialog-information-symbolic"}
+
+    def __init__(self, stack, message, level, actions, timeout, on_gone):
+        self.timeout = timeout
+        self.on_gone = on_gone
+        self.gone = False
+        self._timer = None
+        self._hover = False
+        self._busy = False
+
+        self.revealer = Gtk.Revealer()
+        self.revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.revealer.set_transition_duration(180)
+        self.event_box = Gtk.EventBox()
+        self.event_box.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.event_box.connect("enter-notify-event", self._on_enter)
+        self.event_box.connect("leave-notify-event", self._on_leave)
+
+        self.box = Gtk.Box(spacing=10)
+        ctx = self.box.get_style_context()
+        ctx.add_class("toast")
+        self.icon = Gtk.Image()
+        self.box.pack_start(self.icon, False, False, 0)
+        self.label = Gtk.Label(xalign=0, wrap=True)
+        self.label.set_max_width_chars(46)
+        self.label.set_valign(Gtk.Align.CENTER)
+        self.box.pack_start(self.label, True, True, 0)
+        self.action_box = Gtk.Box(spacing=6)
+        self.box.pack_start(self.action_box, False, False, 0)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        close.set_relief(Gtk.ReliefStyle.NONE)
+        close.set_valign(Gtk.Align.CENTER)
+        close.set_tooltip_text("Dismiss")
+        close.get_style_context().add_class("toast-close")
+        close.connect("clicked", lambda _b: self.dismiss())
+        self.box.pack_start(close, False, False, 0)
+
+        self.event_box.add(self.box)
+        self.revealer.add(self.event_box)
+        self.level = None
+        self.update(message, level)
+        self.set_actions(actions)
+        stack.pack_start(self.revealer, False, False, 0)
+        self.revealer.show_all()
+        GLib.idle_add(self._reveal)
+        self.restart()
+
+    def _reveal(self):
+        if not self.gone:
+            self.revealer.set_reveal_child(True)
+        return False
+
+    def update(self, message, level=None):
+        if level and level != self.level:
+            ctx = self.box.get_style_context()
+            if self.level:
+                ctx.remove_class(f"toast-{self.level}")
+            ctx.add_class(f"toast-{level}")
+            self.level = level
+            self.icon.set_from_icon_name(self.ICONS.get(level, self.ICONS["info"]), Gtk.IconSize.LARGE_TOOLBAR)
+        self.label.set_text(message)
+
+    def set_actions(self, actions):
+        for child in self.action_box.get_children():
+            self.action_box.remove(child)
+        for text, callback in actions:
+            btn = Gtk.Button(label=text)
+            btn.get_style_context().add_class("toast-action")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.connect("clicked", lambda b, cb=callback: cb(self, b))
+            self.action_box.pack_start(btn, False, False, 0)
+        self.action_box.show_all()
+
+    # -- countdown
+    def restart(self):
+        self._stop_timer()
+        if self.timeout and not self._hover and not self._busy and not self.gone:
+            self._timer = GLib.timeout_add(int(self.timeout * 1000), self.dismiss)
+
+    def _stop_timer(self):
+        if self._timer is not None:
+            GLib.source_remove(self._timer)
+            self._timer = None
+
+    def set_busy(self, busy):
+        """While busy (e.g. ejecting) the toast stays on screen."""
+        self._busy = busy
+        if busy:
+            self._stop_timer()
+        else:
+            self.restart()
+
+    def _on_enter(self, *_):
+        self._hover = True
+        self._stop_timer()
+        return False
+
+    def _on_leave(self, widget, event):
+        # Moving onto a child button also fires leave; only react when the pointer really left
+        if event.detail == Gdk.NotifyType.INFERIOR:
+            return False
+        self._hover = False
+        self.restart()
+        return False
+
+    def dismiss(self, *_):
+        if self.gone:
+            return False
+        self.gone = True
+        self._timer = None  # the firing timer (if any) ends by returning False
+        self._stop_timer()
+        self.revealer.set_reveal_child(False)
+        GLib.timeout_add(260, self._destroy)
+        if self.on_gone:
+            self.on_gone(self)
+        return False
+
+    def _destroy(self):
+        self.revealer.destroy()
+        return False
+
+
 class CNCDialog(Gtk.Dialog):
     def _initial_setup(self):
-        """
-        Performs initial auto-centering and G-code generation on startup.
-        """
-        self._auto_center_paths() # First, center the paths
-        self._generate_gcode_from_current_paths() # Then, generate G-code from the centered paths
+        """Runs once the window is up: reads the selected design in a worker thread (large drawings can
+        take a while), then centers it and generates the first G-code."""
+        self._set_stats('<span alpha="60%">Loading design...</span>')
+        config = self.get_config_from_ui()
+
+        def work():
+            try:
+                cut, score = self.svg_parser.get_paths_by_color()
+                if cut or score:
+                    cut, score = self.center_paths_on_bed(
+                        cut, score, float(config.get("bed_width", 300)), float(config.get("bed_height", 200)),
+                        float(config.get("safety_margin", 5)))
+                GLib.idle_add(self._finish_initial_setup, cut, score, None)
+            except Exception as e:
+                GLib.idle_add(self._finish_initial_setup, None, None, e)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_initial_setup(self, cut, score, error):
+        self._set_stats("")
+        if error is not None:
+            logging.error(f"Could not read the selected objects: {error}")
+            return False
+        if not cut and not score:
+            logging.warning("No selectable objects found in the SVG.")
+            return False
+        self.generated_cut_paths = cut
+        self.generated_score_paths = score
+        self.gcode_generated = True
+        self.gcode_preview_zoom = 1.0
+        self.gcode_preview_offset = [0, 0]
+        self._sync_position_fields()
+        self.gcode_preview.queue_draw()
+        self._generate_gcode_from_current_paths()
+        return False
+
     """Main CNC Cutter Control Dialog class."""
 
     def __init__(self, effect):
@@ -233,7 +424,6 @@ class CNCDialog(Gtk.Dialog):
         
         # Load last-used configuration
         self.config = self.config_manager.load_config()
-        self.default_config = self.config_manager.load_default()
         
         self.set_default_size(1320, 860)
         self.set_resizable(True)
@@ -796,7 +986,18 @@ class CNCDialog(Gtk.Dialog):
         self.legend_strip.set_size_request(-1, 36)
         self.legend_strip.connect("draw", self.on_legend_draw)
         preview_box.pack_start(self.legend_strip, False, False, 0)
-        preview_box.pack_start(self.gcode_preview, True, True, 0)
+        preview_overlay = Gtk.Overlay()
+        preview_overlay.add(self.gcode_preview)
+        # Notifications stack up in the bottom-right corner of the preview
+        self.toast_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.toast_stack.set_halign(Gtk.Align.END)
+        self.toast_stack.set_valign(Gtk.Align.END)
+        self.toast_stack.set_margin_end(14)
+        self.toast_stack.set_margin_bottom(14)
+        preview_overlay.add_overlay(self.toast_stack)
+        preview_overlay.set_overlay_pass_through(self.toast_stack, True)
+        self._toasts = {}
+        preview_box.pack_start(preview_overlay, True, True, 0)
 
         # Summary line under the preview: design size, path counts, length and estimated time
         self.stats_label = Gtk.Label(xalign=0)
@@ -979,60 +1180,6 @@ class CNCDialog(Gtk.Dialog):
             logging.error(f"Error during auto-centering: {e}")
             logging.error(tb)
             GLib.idle_add(self.gcode_preview.queue_draw)
-    def _auto_center_paths(self):
-        """
-        Centers the currently selected SVG paths on the bed and updates the preview.
-        Does NOT generate G-code.
-        """
-        # No progress indicator for just centering, as it's usually very fast.
-        try:
-            current_config = self.get_config_from_ui()
-            cut_paths, score_paths = self.svg_parser.get_paths_by_color() 
-
-            # Debug: log number of original SVG paths detected
-            num_cut_svg = len(cut_paths) if cut_paths else 0
-            num_score_svg = len(score_paths) if score_paths else 0
-
-            if not cut_paths and not score_paths:
-                msg = "No selectable objects found in SVG to center."
-                logging.warning(msg) # Log as warning, will be displayed as info
-                return
-
-            bed_w = float(current_config.get("bed_width", 300))
-            bed_h = float(current_config.get("bed_height", 200))
-            margin = float(current_config.get("safety_margin", 5))
-
-            # Perform centering
-            centered_cut_paths, centered_score_paths = self.center_paths_on_bed(cut_paths, score_paths, bed_w, bed_h, margin)
-
-            # Debug: log number of stitched subpaths (after centering)
-            num_cut_stitched = sum(len(path) for path in centered_cut_paths) if centered_cut_paths else 0
-            num_score_stitched = sum(len(path) for path in centered_score_paths) if centered_score_paths else 0
-            logging.info(f"SVG cut paths: {num_cut_svg}, stitched cut subpaths: {num_cut_stitched}")
-            logging.info(f"SVG score paths: {num_score_svg}, stitched score subpaths: {num_score_stitched}")
-
-            # Update internal state with centered paths
-            self.generated_cut_paths = centered_cut_paths
-            self.generated_score_paths = centered_score_paths
-            self.gcode_generated = True # Mark that paths are ready for G-code generation
-
-            # Reset pan and zoom so the preview is centered and fits the bed
-            self.gcode_preview_zoom = 1.0
-            self.gcode_preview_offset = [0, 0]
-            self._sync_position_fields()
-
-            GLib.idle_add(self.gcode_preview.queue_draw) # Redraw preview with centered paths
-            logging.info("Objects centered.")
-
-        except Exception as e:
-            tb = traceback.format_exc()
-            logging.error(f"Error during auto-centering: {e}") # Log as error
-            logging.error(tb) # Log traceback
-
-            GLib.idle_add(self.gcode_preview.queue_draw) # Redraw preview with centered paths
-            logging.info("Objects centered.")
-
-
     def _generate_gcode_from_current_paths(self):
         """
         Generates G-code from the current internal paths (self.generated_cut_paths, self.generated_score_paths).
@@ -1104,29 +1251,33 @@ class CNCDialog(Gtk.Dialog):
         threading.Thread(target=generate_gcode_bg, daemon=True).start()
 
 
+    def show_toast(self, message, level="info", actions=(), timeout=5.0, key=None):
+        """Shows a dismissible notification in the corner of the preview. Returns the toast."""
+        key = key or (level, message)
+        existing = self._toasts.get(key)
+        if existing is not None and not existing.gone:
+            existing.restart()
+            return existing
+        while len(self._toasts) >= 4:   # keep the stack short
+            oldest = next(iter(self._toasts.values()))
+            oldest.dismiss()
+        toast = _Toast(self.toast_stack, message, level, actions, timeout,
+                       lambda t, k=key: self._toasts.pop(k, None))
+        self._toasts[key] = toast
+        return toast
+
     def log_message(self, msg, level="info"):
-        """Problems pop up briefly under the preview; info messages are ignored."""
-        if level in ("error", "warning", "critical"):
-            self._toast(msg, "error" if level in ("error", "critical") else "warning")
+        """Problems pop up as toasts; info messages are ignored."""
+        if level in ("error", "critical"):
+            self.show_toast(msg, "error", timeout=9)
+        elif level == "warning":
+            self.show_toast(msg, "warning", timeout=7)
         return False
 
     def _set_stats(self, markup):
-        """Sets the summary line under the preview (a visible notice keeps priority until it expires)."""
+        """Sets the summary line under the preview."""
         self._stats_markup = markup
-        if getattr(self, "_toast_timer", None) is None:
-            self.stats_label.set_markup(markup)
-
-    def _toast(self, msg, level="error"):
-        color = "#ff5c5c" if level == "error" else "#e8a317"
-        self.stats_label.set_markup(f'<span foreground="{color}"><b>{GLib.markup_escape_text(msg)}</b></span>')
-        if getattr(self, "_toast_timer", None) is not None:
-            GLib.source_remove(self._toast_timer)
-        self._toast_timer = GLib.timeout_add(7000, self._end_toast)
-
-    def _end_toast(self):
-        self._toast_timer = None
-        self.stats_label.set_markup(getattr(self, "_stats_markup", ""))
-        return False
+        self.stats_label.set_markup(markup)
 
     def on_export_clicked(self, widget):
         """Handler for the 'Export G-code' button."""
@@ -1224,77 +1375,45 @@ class CNCDialog(Gtk.Dialog):
         self._show_export_done(filename)
 
     def _show_export_done(self, filename):
-        """Prusa-Slicer-style popup: where the file went, open its folder, eject a removable drive."""
+        """Toast in the corner of the preview: where the file went, Open Folder, and Eject for USB drives."""
         drive = removable_drive.find_removable(filename)
-        dialog = Gtk.Dialog(title="G-code exported", transient_for=self, modal=True)
-        dialog.set_resizable(False)
-        area = dialog.get_content_area()
-        area.set_border_width(18)
-        area.set_spacing(10)
+        name = os.path.basename(filename)
+        text = f"Exported {name}" + (f" to {drive['label']}" if drive else "")
 
-        top = Gtk.Box(spacing=14)
-        top.pack_start(Gtk.Image.new_from_icon_name("emblem-ok-symbolic", Gtk.IconSize.DIALOG), False, False, 0)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        title = Gtk.Label(xalign=0)
-        title.set_markup("<b>G-code exported</b>")
-        path_label = Gtk.Label(label=filename, xalign=0, selectable=True)
-        path_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-        path_label.set_max_width_chars(48)
-        status = Gtk.Label(xalign=0, wrap=True)
-        status.set_max_width_chars(48)
-        if drive:
-            status.set_markup(f'<span alpha="70%">Saved to removable drive <b>{GLib.markup_escape_text(drive["label"])}</b></span>')
-        for w in (title, path_label, status):
-            text.pack_start(w, False, False, 0)
-        top.pack_start(text, True, True, 0)
-        area.pack_start(top, False, False, 0)
-
-        # Plain buttons (not response buttons) so Eject / Open Folder don't close the popup.
-        actions = dialog.get_action_area()
-        eject_btn = None
-        if drive and removable_drive.can_eject():
-            eject_btn = Gtk.Button(label=f"Eject {drive['label']}")
-            eject_btn.set_image(Gtk.Image.new_from_icon_name("media-eject-symbolic", Gtk.IconSize.BUTTON))
-            eject_btn.set_always_show_image(True)
-            actions.pack_start(eject_btn, False, False, 0)
-        folder_btn = Gtk.Button(label="Open Folder")
-        actions.pack_start(folder_btn, False, False, 0)
-        done_btn = dialog.add_button("Done", Gtk.ResponseType.CLOSE)
-        done_btn.get_style_context().add_class("suggested-action")
-        dialog.set_default_response(Gtk.ResponseType.CLOSE)
-
-        def open_folder(_btn):
+        def open_folder(_toast, _btn):
             uri = GLib.filename_to_uri(os.path.dirname(filename), None)
             try:
                 Gtk.show_uri_on_window(self, uri, Gdk.CURRENT_TIME)
             except GLib.Error as e:
                 logging.warning(f"Could not open the folder: {e.message}")
-        folder_btn.connect("clicked", open_folder)
 
-        def finished(ok, message):
-            if ok:
-                status.set_markup(f'<span foreground="#3dd13a"><b>Safe to remove</b> {GLib.markup_escape_text(drive["label"])}</span>')
-                folder_btn.set_sensitive(False)
-                self.log_message(f"Ejected {drive['label']}.")
-            else:
-                status.set_markup(f'<span foreground="#e5484d">Could not eject: {GLib.markup_escape_text(message)}</span>')
-                eject_btn.set_sensitive(True)
-            return False
+        def on_eject(toast, btn):
+            btn.set_sensitive(False)
+            toast.set_busy(True)
+            toast.update(f"Ejecting {drive['label']}...", "info")
 
-        def on_eject(_btn):
-            eject_btn.set_sensitive(False)
-            status.set_markup('<span alpha="70%">Ejecting...</span>')
+            def finished(ok, message):
+                target = toast if not toast.gone else self.show_toast("", "info", timeout=5)
+                target.set_busy(False)
+                if ok:
+                    target.update(f"Safe to remove {drive['label']}", "success")
+                    target.set_actions([])
+                else:
+                    target.update(f"Could not eject {drive['label']}: {message}", "error")
+                    target.set_actions([("Retry", on_eject)])
+                target.timeout = 8
+                target.restart()
+                return False
 
             def worker():
                 ok, message = removable_drive.eject(drive)
                 GLib.idle_add(finished, ok, message)
             threading.Thread(target=worker, daemon=True).start()
-        if eject_btn:
-            eject_btn.connect("clicked", on_eject)
 
-        dialog.show_all()
-        dialog.run()
-        dialog.destroy()
+        actions = [("Open Folder", open_folder)]
+        if drive and removable_drive.can_eject():
+            actions.append((f"Eject {drive['label']}", on_eject))
+        self.show_toast(text, "success", actions=actions, timeout=7, key=("export", filename))
 
     def on_dialog_close(self, widget):
         """Saves configuration when the dialog is closed."""

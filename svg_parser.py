@@ -40,7 +40,7 @@ class SVGParser:
     # --------------------------------------------------------------- selection
     def _selected_shapes(self):
         """Selected shapes plus everything inside selected groups, each once."""
-        seen = []
+        seen, seen_ids = [], set()
         for selected in self.svg.selection.get():
             candidates = [selected]
             try:
@@ -48,8 +48,9 @@ class SVGParser:
             except Exception:
                 pass
             for el in candidates:
-                if any(el is s for s in seen):
+                if id(el) in seen_ids:
                     continue
+                seen_ids.add(id(el))
                 seen.append(el)
         return [el for el in seen if isinstance(el, _SHAPES)]
 
@@ -79,27 +80,52 @@ class SVGParser:
 
     # --------------------------------------------------------------- stitching
     def _stitch(self, subpaths, tolerance):
-        """Greedily chains subpaths whose endpoints touch (within tolerance), reversing as needed."""
+        """Greedily chains subpaths whose endpoints touch (within tolerance), reversing as needed.
+
+        Endpoints are bucketed in a grid so each lookup only inspects nearby points (fast on
+        drawings with thousands of segments).
+        """
         subpaths = [s for s in subpaths if len(s) >= 2]
-        unused = sorted(subpaths, key=lambda s: -len(s))
+        order = sorted(range(len(subpaths)), key=lambda i: -len(subpaths[i]))
+        used = [False] * len(subpaths)
+        cell = max(tolerance, 1e-6)
+        grid = {}
+
+        def key(pt):
+            return (int(math.floor(pt[0] / cell)), int(math.floor(pt[1] / cell)))
+
+        for i, sub in enumerate(subpaths):
+            grid.setdefault(key(sub[0]), []).append((i, False))   # (index, touches at its end?)
+            grid.setdefault(key(sub[-1]), []).append((i, True))
+
+        def nearest(end):
+            kx, ky = key(end)
+            best = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for i, at_end in grid.get((kx + dx, ky + dy), ()):
+                        if used[i]:
+                            continue
+                        pt = subpaths[i][-1] if at_end else subpaths[i][0]
+                        d = math.hypot(pt[0] - end[0], pt[1] - end[1])
+                        if d < tolerance and (best is None or d < best[0]):
+                            best = (d, i, at_end)
+            return best
+
         chains = []
-        while unused:
-            chain = list(unused.pop(0))
-            while unused:
-                end = chain[-1]
-                best_idx, best_dist, best_rev = None, None, False
-                for idx, sub in enumerate(unused):
-                    d_start = math.hypot(sub[0][0] - end[0], sub[0][1] - end[1])
-                    d_end = math.hypot(sub[-1][0] - end[0], sub[-1][1] - end[1])
-                    if best_dist is None or d_start < best_dist:
-                        best_idx, best_dist, best_rev = idx, d_start, False
-                    if d_end < best_dist:
-                        best_idx, best_dist, best_rev = idx, d_end, True
-                if best_dist is None or best_dist >= tolerance:
+        for start in order:
+            if used[start]:
+                continue
+            used[start] = True
+            chain = list(subpaths[start])
+            while True:
+                best = nearest(chain[-1])
+                if best is None:
                     break
-                nxt = unused.pop(best_idx)
-                if best_rev:
-                    nxt = nxt[::-1]
+                _, i, reverse = best
+                used[i] = True
+                nxt = subpaths[i][::-1] if reverse else subpaths[i]
+                end = chain[-1]
                 if math.hypot(nxt[0][0] - end[0], nxt[0][1] - end[1]) < 1e-6:
                     chain.extend(nxt[1:])
                 else:
