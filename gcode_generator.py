@@ -3,6 +3,36 @@
 JD CNC G-code Generator - Main Extension File
 Creates a comprehensive CNC cutter control dialog for Inkscape.
 """
+import time
+_T0 = time.perf_counter()
+_PROFILE = []
+
+
+def _prof(label):
+    """Records a startup timing mark (written out when JD_CNC_PROFILE=1 is set)."""
+    _PROFILE.append((label, time.perf_counter() - _T0))
+
+
+def _write_profile():
+    import os as _os
+    if not _os.environ.get("JD_CNC_PROFILE"):
+        return
+    try:
+        with open(_os.path.join(_os.path.expanduser("~"), "jd_cnc_startup.txt"), "w") as f:
+            try:  # how long the Python process had already been alive when this script began
+                with open("/proc/self/stat") as st:
+                    ticks = int(st.read().rsplit(")", 1)[1].split()[19])
+                with open("/proc/uptime") as up:
+                    age = float(up.read().split()[0]) - ticks / _os.sysconf("SC_CLK_TCK")
+                f.write(f"python started {age - _PROFILE[0][1]:.2f}s before the script's first line\n")
+            except Exception:
+                pass
+            for label, t in _PROFILE:
+                f.write(f"{t:6.2f}s  {label}\n")
+    except OSError:
+        pass
+
+
 import warnings
 # PyGObject's asyncio glue (gi/events.py) triggers DeprecationWarnings on Python 3.14+.
 # They come from the library, not this extension, so silence them before importing gi.
@@ -23,6 +53,7 @@ import subprocess
 from config_manager import ConfigManager
 from svg_parser import SVGParser
 from gcode_logic import GCodeLogic
+_prof("imports done (gi, inkex, local modules)")
 import re
 import threading
 import traceback
@@ -30,7 +61,7 @@ import os
 import logging
 
 # Define a script version for easier debugging
-SCRIPT_VERSION = "1.7.0"
+SCRIPT_VERSION = "1.7.1"
 
 APP_ID = "jd-cnc-gcode-generator"
 APP_NAME = "JD CNC G-code Generator"
@@ -252,6 +283,7 @@ class _Toast:
         self.timeout = timeout
         self.on_gone = on_gone
         self.gone = False
+        self.by_user = False
         self._timer = None
         self._hover = False
         self._busy = False
@@ -280,7 +312,7 @@ class _Toast:
         close.set_valign(Gtk.Align.CENTER)
         close.set_tooltip_text("Dismiss")
         close.get_style_context().add_class("toast-close")
-        close.connect("clicked", lambda _b: self.dismiss())
+        close.connect("clicked", lambda _b: self.dismiss(by_user=True))
         self.box.pack_start(close, False, False, 0)
 
         self.event_box.add(self.box)
@@ -351,10 +383,13 @@ class _Toast:
         self.restart()
         return False
 
-    def dismiss(self, *_):
+    def dismiss(self, *_, by_user=False, instant=False):
         if self.gone:
             return False
         self.gone = True
+        self.by_user = by_user
+        if instant:
+            self.revealer.set_transition_duration(0)
         self._timer = None  # the firing timer (if any) ends by returning False
         self._stop_timer()
         self.revealer.set_reveal_child(False)
@@ -388,6 +423,7 @@ class CNCDialog(Gtk.Dialog):
         threading.Thread(target=work, daemon=True).start()
 
     def _finish_initial_setup(self, cut, score, error):
+        _prof("design read + centered")
         self._set_stats("")
         if error is not None:
             logging.error(f"Could not read the selected objects: {error}")
@@ -492,6 +528,8 @@ class CNCDialog(Gtk.Dialog):
 
         # Initial setup: auto-center and then generate G-code
         GLib.idle_add(self._initial_setup)
+        _prof("window built")
+        self.connect("map-event", lambda *_: _prof("window on screen") and False)
 
 
     def _setup_logging(self):
@@ -1228,10 +1266,9 @@ class CNCDialog(Gtk.Dialog):
                             break
                 
                 if out_of_bounds:
+                    # The red preview and its single notice already say so; just don't generate
                     GLib.idle_add(self.stop_progress)
-                    msg = "Object detected outside of cutter area. Please adjust or re-center."
-                    logging.error(msg) # Log as error
-                    return # Abort G-code generation
+                    return
 
                 # Generate G-code using the already prepared (e.g., centered) paths
                 gcode, stats = self.gcode_logic.generate(current_config, self.generated_cut_paths, self.generated_score_paths)
@@ -1262,9 +1299,29 @@ class CNCDialog(Gtk.Dialog):
             oldest = next(iter(self._toasts.values()))
             oldest.dismiss()
         toast = _Toast(self.toast_stack, message, level, actions, timeout,
-                       lambda t, k=key: self._toasts.pop(k, None))
+                       lambda t, k=key: self._toast_gone(k, t))
         self._toasts[key] = toast
         return toast
+
+    def _toast_gone(self, key, toast):
+        self._toasts.pop(key, None)
+        if key == "oob" and toast.by_user:
+            self._oob_dismissed = True   # the user closed it; stay quiet until the design is back inside
+
+    def _sync_oob_notice(self):
+        """The one and only out-of-bounds notice: shown while the design is outside the cutting area,
+        gone the moment it is back inside."""
+        bad = getattr(self, "_preview_oob", False)
+        toast = self._toasts.get("oob")
+        if bad:
+            if toast is None and not getattr(self, "_oob_dismissed", False):
+                self.show_toast("Outside the cutting area. Move the design inside the dashed line.",
+                                "error", timeout=0, key="oob")
+        else:
+            self._oob_dismissed = False
+            if toast is not None:
+                toast.dismiss(instant=True)
+        return False
 
     def log_message(self, msg, level="info"):
         """Problems pop up as toasts; info messages are ignored."""
@@ -1857,6 +1914,7 @@ class CNCDialog(Gtk.Dialog):
         return value
 
     def set_gcode_text(self, gcode, stats=None, cut_paths=None, score_paths=None):
+        _prof(f"G-code ready ({gcode.count(chr(10)) + 1} lines)")
         self._skip_highlight = True   # we highlight explicitly below; don't let "changed" schedule a second pass
         self.gcode_text_buffer.set_text(gcode)
         self._skip_highlight = False
@@ -1972,24 +2030,13 @@ class CNCDialog(Gtk.Dialog):
             cr.move_to(x + 33, y)
             cr.show_text(text)
             x += 33 + cr.text_extents(text).x_advance + 22
-        if getattr(self, "_preview_oob", False):
-            label = "Outside the cutting area"
-            ext = cr.text_extents(label)
-            bw = ext.x_advance + 24
-            _rounded_rect(cr, w - bw - 12, (h - 22) / 2, bw, 22, 11)
-            cr.set_source_rgba(*self.PV_BAD, 0.95)
-            cr.fill()
-            cr.set_source_rgb(1, 1, 1)
-            cr.move_to(w - bw, y)
-            cr.show_text(label)
         cr.restore()
 
     def _set_oob(self, bad):
         """Records out-of-bounds state and repaints the header badge when it changes."""
         if bad != getattr(self, "_preview_oob", False):
             self._preview_oob = bad
-            if hasattr(self, "legend_strip"):
-                self.legend_strip.queue_draw()
+            GLib.idle_add(self._sync_oob_notice)   # not inside the draw handler
 
     def _draw_preview_scene(self, widget, cr, w, h):
         config = self.get_config_from_ui()
@@ -2265,6 +2312,7 @@ class CNCDialog(Gtk.Dialog):
         self._update_export_state()
         if self._skip_highlight:
             return
+        self._highlight_run = getattr(self, "_highlight_run", 0) + 1   # stop any pass still running
         if self._highlight_timer is not None:
             GLib.source_remove(self._highlight_timer)
         self._highlight_timer = GLib.timeout_add(300, self._highlight_after_edit)
@@ -2275,24 +2323,47 @@ class CNCDialog(Gtk.Dialog):
         return False  # run once
 
     def _highlight_gcode(self):
-        """Colors G-code tokens in the side panel (Kate-style)."""
+        """Colors G-code tokens in the side panel (Kate-style). The first screenful is colored at once and
+        the rest in small background slices, so a long program never freezes the window."""
         buf = self.gcode_text_buffer
-        start_iter, end_iter = buf.get_start_iter(), buf.get_end_iter()
+        self._highlight_run = getattr(self, "_highlight_run", 0) + 1
+        start_iter, end_iter = buf.get_bounds()
         for tag in self.gcode_tags.values():
             buf.remove_tag(tag, start_iter, end_iter)
+        lines = buf.get_text(start_iter, end_iter, False).split("\n")
+        self._highlight_chunk(self._highlight_run, 0, lines, 150)
+
+    def _highlight_chunk(self, run, start, lines, count=400):
+        if run != self._highlight_run:
+            return False  # the text changed; a newer pass owns the highlighting now
+        buf = self.gcode_text_buffer
+        end = min(start + count, len(lines))
         try:
-            text = buf.get_text(start_iter, end_iter, False)
-            offset = 0
-            for line in text.split("\n"):
+            for n in range(start, end):
+                line = lines[n]
+                if not line:
+                    continue
+                line_start = buf.get_iter_at_line(n)
                 for m in self._GCODE_TOKEN.finditer(line):
                     tag = self.gcode_tags.get(m.lastgroup)
                     if tag is None or m.start() == m.end():
                         continue
-                    buf.apply_tag(tag, buf.get_iter_at_offset(offset + m.start()),
-                                  buf.get_iter_at_offset(offset + m.end()))
-                offset += len(line) + 1
+                    a = line_start.copy()
+                    a.set_line_offset(m.start())
+                    b = line_start.copy()
+                    b.set_line_offset(m.end())
+                    buf.apply_tag(tag, a, b)
         except Exception as e:
             logging.debug(f"G-code highlighting skipped: {e}")
+            return False
+        if end < len(lines):
+            GLib.idle_add(self._highlight_chunk, run, end, lines, 400, priority=GLib.PRIORITY_LOW)
+        else:
+            _prof("G-code highlighted")
+            if not getattr(self, "_profile_written", False):
+                self._profile_written = True
+                _write_profile()
+        return False
 
     def on_copy_clicked(self, button):
         """Copies the whole G-code text to the clipboard and briefly confirms with a check mark."""
